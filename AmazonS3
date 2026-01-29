@@ -1,0 +1,121 @@
+
+users can upload file or objects to buckets
+users can retrieve objects by key
+users can delete objects in a bucket
+users can list all the objects in the bucket
+users can create or delete buckets
+we need to have multiple version of objects
+for every objects we might have some permissions or authentication to see
+
+NFRS
+system should be durable with 99.999999999% durability, we should not lose data
+our system should be available like 99.99% as this is a storage
+we might need consistency for read after write but eventual consistency acceptable
+i am choosing availability over consistency
+"Support billions of objects, petabytes of data, millions of requests/sec"
+latency should be low but its ok to take some time for big objects
+our system should be secure so other than required users no one can access,Role-based access control (RBAC), encryption at rest/transit
+cost should be less
+partition tolerance , system must work across network partitions
+support high throughput
+
+capacity estimation
+500m users , suppose each user uploads 1 file per day
+
+500m per day = 0.5 billion per day
+
+suppose each user downloads 5 per day ,
+writes :- 500M*5 = 2.5billion downloads / day
+
+total requests per day = 3 billion
+requests per second = 30k request per second almost
+peak we can say it as 80K
+
+storage
+0.5 billions per day * 1 MB = 0.5 billion mb = 0.5 pb per day
+for 5 yeats = 0.5*365*5 = 900pb almost equal to 1 exabytes
+with replication = 3 exabytes
+
+bandwidth
+0.5 billion uploads per day * 1 mb /86400 ~ 6Gb per second
+download band width = 30gb per second
+total bandwidth = 36 gb per second
+peak = 72 gb per second
+
+we will have load balancer first then we will authenticate user this is different service
+
+loadbalancer -> authentocation of user and then we will give token
+loadbalancer -> we will check what are the permissions of users and if he has only read access , he can just read
+and if he has both read and write access then he can read and write
+
+so loadbalancer :- every write requests and read requests is going to the service
+we can keep one different microservice for this
+
+loadbalancer -> permission service
+loadbalancer -> read and write service of objects
+we willl have multiple instances of it
+
+this will connect to storage service which will connect to actual storage
+
+for storing we need to have one storage we can just use blob storage of azure
+we will create bucket as folders and then we will add the keys to it key is file name and
+we will upload action daya in that key file , so we can store folfer also inside each bucket
+
+we might need replication and we can do primary leader replication , immediate write we will direct to primary db
+and remaining we can direct to replicated nodes
+
+and also we have multi version of objects rigth we can do like this for every object win each bucket we can have folder
+and then in that folder we will add v1 , v2 , ..... v100 like that , we can give all the versions
+we need to partition the data also so we can have multiple nodes and each node will have some part of data becuase our
+writes are higher and one single node will not be able to handle this much of load
+
+our access patterns is to fetch data so we can use object key as partiton data ,
+
+if user needs all the objects created by him like , then this is some different use case
+we can have some objcct meta data seperate which consists of this data and we can use userId as index there
+and when he wants to downoad then we can redirect to above storage
+
+
+so we have 3 services and one storage
+one for authentication
+
+DATA REPLICATION (for 11 nines durability):
+- Store 3 copies of each object
+- Across different availability zones
+- Synchronous replication (all 3 copies before ACK)
+- NOT primary-leader (that's for databases)
+
+METADATA REPLICATION:
+- Use database's built-in replication
+- Eventual consistency is OK for metadata
+
+VERSIONING:
+- Store version in metadata, not folder structure
+- Object key: bucket/objectKey
+- Storage: bucket/objectKey/versionId (UUID)
+- Metadata tracks: objectKey → [v1_id, v2_id, v3_id]
+- Latest version is default
+
+PARTITIONING STRATEGY:
+- Hash(bucketId + objectKey) % N nodes
+- Consistent hashing to minimize rebalancing
+- Each node handles ~1/N of data
+- Example: 1000 nodes, each handles 3 TB
+
+DATA STORAGE:
+- Custom distributed file system
+- Each data node: commodity hardware with disks
+- Store objects as files: /data/{bucketId}/{objectKey}/{versionId}
+- Use ext4/XFS file system
+- Each node: 10-100 TB capacity
+
+CLIENT → Load Balancer → Auth Service → Permission Check
+  → Metadata Service (create entry)
+  → Upload Service → Data Nodes (3 replicas)
+  → Metadata Service (update status: COMPLETE)
+  → Return success to client
+
+CLIENT → Load Balancer → Auth Service → Permission Check
+    → Metadata Service (get object location)
+    → Download Service → Data Node
+    → Stream data to client
