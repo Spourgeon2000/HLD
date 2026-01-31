@@ -1,0 +1,743 @@
+================================================================================
+TWITTER - MICROBLOGGING PLATFORM
+================================================================================
+🟡 LEVEL 2 - MEDIUM (Timeline, trending, fan-out)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Tweet, Timeline, Follow)
+4-6 min   | Non-Functional Requirements (Low latency, High availability)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: Timeline Generation (Fan-out)
+35-45 min | Deep Dive: Trending Topics
+45-50 min | Deep Dive: Tweet Storage & Retrieval
+50-55 min | Data Flows
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build microblogging platform like Twitter/X
+- Users post tweets (280 characters)
+- Users follow other users
+- Users see timeline of tweets from people they follow
+- Trending topics (hashtags)
+- Handle 500M users, 500M tweets/day
+
+REAL-WORLD EXAMPLES:
+- Twitter/X: 450M users, 500M tweets/day
+- Threads: 150M users
+- Mastodon: 10M users
+- Bluesky: 5M users
+
+KEY CHALLENGES:
+1. TIMELINE: Generate timeline for 500M users
+2. FAN-OUT: User with 100M followers posts tweet
+3. TRENDING: Calculate trending topics in real-time
+4. SCALABILITY: 500M tweets/day = 5.8K tweets/sec
+5. LATENCY: Timeline loads in <500ms
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. TWEET ⭐ CORE
+   - Post tweet (280 characters)
+   - Reply to tweet
+   - Retweet
+   - Like tweet
+   - Delete tweet
+
+2. TIMELINE
+   - View home timeline (tweets from followed users)
+   - View user timeline (tweets from specific user)
+   - Infinite scroll (pagination)
+
+3. SOCIAL FEATURES
+   - Follow/unfollow users
+   - View followers/following
+   - Mentions (@username)
+   - Hashtags (#topic)
+
+4. TRENDING
+   - Trending topics (hashtags)
+   - Trending by location
+   - Trending by time (last hour, last day)
+
+5. SEARCH
+   - Search tweets by keyword
+   - Search users
+   - Search hashtags
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+1. AVAILABILITY: 99.9% uptime
+2. LATENCY: Timeline <500ms, Tweet post <1 second
+3. CONSISTENCY: Eventual consistency (timeline can be slightly stale)
+4. SCALABILITY: 500M users, 500M tweets/day
+5. DURABILITY: Never lose tweets
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 500M users
+- 20% active daily (100M users)
+- Each active user: 5 tweets/day, 50 timeline views/day
+
+TRAFFIC:
+- Tweets/day: 100M users × 5 tweets = 500M tweets/day
+- Tweets/sec: 500M / 86400 = 5.8K tweets/sec
+- Timeline views/day: 100M users × 50 views = 5B views/day
+- Timeline views/sec: 5B / 86400 = 58K views/sec
+
+STORAGE:
+- Tweets/day: 500M tweets × 300 bytes (average) = 150 GB/day
+- Tweets/year: 150 GB × 365 = 54.75 TB/year
+- With metadata (likes, retweets): 54.75 TB × 2 = 109.5 TB/year
+
+BANDWIDTH:
+- Upload: 5.8K tweets/sec × 300 bytes = 1.74 MB/sec
+- Download (timeline): 58K views/sec × 20 tweets × 300 bytes = 348 MB/sec
+
+COST:
+- Storage: 109.5 TB × $23/TB/month = $2.5K/month
+- Servers: 200 instances (c5.2xlarge) - $60K/month
+- Database: 20 instances (r5.4xlarge) - $20K/month
+- Cache: 50 Redis instances - $15K/month
+- Total: ~$100K/month
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+HIGH-LEVEL ARCHITECTURE:
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    │  (Web/Mobile)│
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Service 1 │  │ API Service 2 │  │ API Service 3 │
+│ (Stateless)   │  │ (Stateless)   │  │ (Stateless)   │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+
+
+
+COMPONENTS:
+1. API Service: Handle requests (tweet, timeline, follow)
+2. Cassandra: Store tweets (wide-column, high write throughput)
+3. Redis: Cache timelines
+4. Kafka: Event stream (new tweet, new follow)
+5. Fan-out Workers: Generate timelines
+6. ElasticSearch: Search tweets, users, hashtags
+
+
+================================================================================
+DEEP DIVE 1: TIMELINE GENERATION (FAN-OUT)
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: User with 100M followers posts tweet. How to update 100M timelines?
+
+APPROACH 1: Fan-out on Read (Pull Model)
+```
+function getTimeline(userId):
+    // Get list of users I follow
+    following = db.query("SELECT followee_id FROM follows WHERE follower_id=?", userId)
+
+    // Get recent tweets from all followed users
+    tweets = db.query("SELECT * FROM tweets WHERE user_id IN (?) ORDER BY created_at DESC LIMIT 20", following)
+
+    return tweets
+```
+
+TRADE-OFF:
+- ✅ Simple
+- ✅ No storage overhead
+- ❌ Slow (query 1000 users every time)
+- ❌ Expensive (join across many users)
+
+
+APPROACH 2: Fan-out on Write (Push Model)
+```
+// When user posts tweet
+function onTweetPosted(tweetId, userId):
+    // Get all followers
+    followers = db.query("SELECT follower_id FROM follows WHERE followee_id=?", userId)
+
+    // Add tweet to each follower's timeline (in Redis)
+    for followerId in followers:
+        redis.lpush(f"timeline:{followerId}", tweetId)
+        redis.ltrim(f"timeline:{followerId}", 0, 999)  // Keep only top 1000
+```
+
+```
+// When user requests timeline
+function getTimeline(userId):
+    // Get tweet IDs from Redis
+    tweetIds = redis.lrange(f"timeline:{userId}", 0, 19)  // Top 20
+
+    // Get tweet data from Cassandra
+    tweets = db.query("SELECT * FROM tweets WHERE tweet_id IN (?)", tweetIds)
+
+    return tweets
+```
+
+TRADE-OFF:
+- ✅ Fast reads (timeline pre-computed)
+- ✅ Low latency (<100ms)
+- ❌ Slow writes (must update 100M timelines for celebrity)
+- ❌ Storage overhead
+
+
+APPROACH 3: Hybrid (Twitter's approach) ⭐ STANDARD
+- Regular users (<1M followers): Fan-out on write
+- Celebrities (>1M followers): Fan-out on read
+- Reason: Don't want to update 100M timelines when celebrity posts
+
+```
+function onTweetPosted(tweetId, userId):
+    user = db.query("SELECT follower_count FROM users WHERE user_id=?", userId)
+
+    if user.follower_count < 1000000:
+        // Fan-out on write (push to all followers)
+        followers = db.query("SELECT follower_id FROM follows WHERE followee_id=?", userId)
+        for followerId in followers:
+            redis.lpush(f"timeline:{followerId}", tweetId)
+    else:
+        // Fan-out on read (celebrity, don't push)
+        redis.sadd("celebrities", userId)
+```
+
+```
+function getTimeline(userId):
+    // Get pre-computed timeline (from regular users)
+    tweetIds = redis.lrange(f"timeline:{userId}", 0, 19)
+
+    // Get tweets from celebrities I follow (on-demand)
+    celebrities = db.query("SELECT followee_id FROM follows WHERE follower_id=? AND followee_id IN (?)",
+                           userId, redis.smembers("celebrities"))
+
+    celebrityTweets = db.query("SELECT * FROM tweets WHERE user_id IN (?) ORDER BY created_at DESC LIMIT 20",
+                               celebrities)
+
+    // Merge and sort by timestamp
+    allTweets = merge(tweetIds, celebrityTweets)
+    return allTweets[:20]
+```
+
+OUR CHOICE: Hybrid approach
+- Reason: Best of both worlds
+- Trade-off: More complexity
+
+
+================================================================================
+DEEP DIVE 2: TRENDING TOPICS
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: Calculate trending hashtags in real-time
+
+NAIVE APPROACH: Count hashtags in last hour
+```
+function getTrending():
+    // Count all hashtags in last hour
+    hashtags = db.query("SELECT hashtag, COUNT(*) as count FROM tweets WHERE created_at > now() - 1 hour GROUP BY hashtag ORDER BY count DESC LIMIT 10")
+    return hashtags
+```
+
+PROBLEM: Too slow (scan all tweets in last hour)
+
+
+SOLUTION: Stream Processing with Kafka ⭐ STANDARD
+```
+// Kafka consumer (stream processor)
+function processTweet(tweet):
+    // Extract hashtags
+    hashtags = extractHashtags(tweet.text)
+
+    for hashtag in hashtags:
+        // Increment count in Redis (with expiration)
+        redis.zincrby("trending:global", 1, hashtag)
+        redis.expire("trending:global", 3600)  // Expire after 1 hour
+
+        // Increment count by location
+        if tweet.location:
+            redis.zincrby(f"trending:{tweet.location}", 1, hashtag)
+            redis.expire(f"trending:{tweet.location}", 3600)
+```
+
+```
+// Get trending hashtags
+function getTrending(location=None):
+    if location:
+        return redis.zrevrange(f"trending:{location}", 0, 9)  // Top 10
+    else:
+        return redis.zrevrange("trending:global", 0, 9)
+```
+
+TRADE-OFF:
+- ✅ Fast (Redis sorted set)
+- ✅ Real-time (updated as tweets arrive)
+- ❌ Approximate (not exact count)
+
+
+DECAY FUNCTION (Trending = Recent + Popular):
+```
+function calculateTrendingScore(hashtag):
+    count = redis.zscore("trending:global", hashtag)
+    age = now() - redis.get(f"trending:first_seen:{hashtag}")
+
+    // Score = count / (age + 2)^1.5 (Hacker News algorithm)
+    score = count / pow(age + 2, 1.5)
+
+    redis.zadd("trending:global", score, hashtag)
+```
+
+
+================================================================================
+DEEP DIVE 3: TWEET STORAGE & RETRIEVAL
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: Store 500M tweets/day, retrieve user timeline efficiently
+
+DATABASE CHOICE: Cassandra (wide-column store)
+- Reason: High write throughput, horizontal scaling
+- Trade-off: Eventual consistency
+
+SCHEMA:
+```
+// Tweets table (partition by tweet_id)
+CREATE TABLE tweets (
+    tweet_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    text VARCHAR(280),
+    created_at TIMESTAMP,
+    likes_count INT,
+    retweets_count INT
+);
+
+// User timeline table (partition by user_id)
+CREATE TABLE user_timeline (
+    user_id BIGINT,
+    tweet_id BIGINT,
+    created_at TIMESTAMP,
+    PRIMARY KEY (user_id, created_at)
+) WITH CLUSTERING ORDER BY (created_at DESC);
+```
+
+WRITE FLOW:
+```
+function postTweet(userId, text):
+    tweetId = generateId()
+    timestamp = now()
+
+    // Write to tweets table
+    db.insert("INSERT INTO tweets (tweet_id, user_id, text, created_at) VALUES (?, ?, ?, ?)",
+              tweetId, userId, text, timestamp)
+
+    // Write to user timeline table
+    db.insert("INSERT INTO user_timeline (user_id, tweet_id, created_at) VALUES (?, ?, ?)",
+              userId, tweetId, timestamp)
+
+    // Publish event to Kafka
+    kafka.publish("tweet.posted", {tweetId, userId})
+
+    return tweetId
+```
+
+READ FLOW (User Timeline):
+```
+function getUserTimeline(userId, limit=20):
+    // Query user timeline table (fast! partition key + clustering key)
+    tweets = db.query("SELECT * FROM user_timeline WHERE user_id=? LIMIT ?", userId, limit)
+    return tweets
+```
+
+READ FLOW (Home Timeline):
+```
+function getHomeTimeline(userId):
+    // Get from Redis cache (pre-computed by fan-out workers)
+    tweetIds = redis.lrange(f"timeline:{userId}", 0, 19)
+
+    // Get tweet data from Cassandra
+    tweets = db.query("SELECT * FROM tweets WHERE tweet_id IN (?)", tweetIds)
+
+    return tweets
+```
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+-- Users table
+CREATE TABLE users (
+    user_id BIGINT PRIMARY KEY,
+    username VARCHAR(50),
+    display_name VARCHAR(100),
+    bio TEXT,
+    follower_count INT,
+    following_count INT,
+    created_at TIMESTAMP
+);
+
+-- Tweets table
+CREATE TABLE tweets (
+    tweet_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    text VARCHAR(280),
+    reply_to_tweet_id BIGINT,
+    created_at TIMESTAMP,
+    likes_count INT,
+    retweets_count INT
+);
+
+-- Follows table
+CREATE TABLE follows (
+    follow_id BIGINT PRIMARY KEY,
+    follower_id BIGINT,
+    followee_id BIGINT,
+    created_at TIMESTAMP,
+    UNIQUE INDEX idx_follower_followee (follower_id, followee_id),
+    INDEX idx_followee (followee_id)
+);
+
+-- Likes table
+CREATE TABLE likes (
+    like_id BIGINT PRIMARY KEY,
+    tweet_id BIGINT,
+    user_id BIGINT,
+    created_at TIMESTAMP,
+    UNIQUE INDEX idx_tweet_user (tweet_id, user_id)
+);
+```
+
+
+================================================================================
+DATA FLOWS & TRADE-OFFS
+================================================================================
+
+TWEET POST FLOW:
+1. User posts tweet → API service receives
+2. Write to Cassandra (tweets table, user_timeline table)
+3. Publish event to Kafka
+4. Fan-out worker receives event
+5. Fan-out worker pushes tweet to followers' timelines (Redis)
+6. Index tweet in ElasticSearch (for search)
+
+TIMELINE FLOW:
+1. User requests timeline → API service receives
+2. Check Redis cache (timeline:{userId})
+3. If cache hit → Return tweet IDs
+4. Fetch tweet data from Cassandra
+5. Return timeline to user
+
+TRENDING FLOW:
+1. Tweet posted → Kafka event
+2. Stream processor extracts hashtags
+3. Increment hashtag count in Redis (sorted set)
+4. Apply decay function (recent + popular)
+5. User requests trending → Return top 10 from Redis
+
+
+================================================================================
+MONITORING & COST
+================================================================================
+
+KEY METRICS:
+- Tweet post latency
+- Timeline load latency
+- Fan-out latency (time to update all followers)
+- Cache hit ratio (Redis)
+- Trending accuracy
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. POST TWEET
+```
+POST /api/tweets
+Content-Type: application/json
+Authorization: Bearer <JWT_TOKEN>
+
+Request:
+{
+  "text": "Hello Twitter! #firsttweet",
+  "media_ids": ["media_123", "media_456"],  // Optional
+  "reply_to": null                          // Optional (tweet_id for replies)
+}
+
+Response (201 Created):
+{
+  "tweet_id": "1234567890",
+  "text": "Hello Twitter! #firsttweet",
+  "author": {
+    "user_id": "789",
+    "username": "johndoe",
+    "display_name": "John Doe"
+  },
+  "created_at": "2024-01-01T00:00:00Z",
+  "likes": 0,
+  "retweets": 0,
+  "replies": 0
+}
+```
+
+2. GET TIMELINE (Home Feed)
+```
+GET /api/timeline?limit=20&cursor=tweet_1234567890
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "tweets": [
+    {
+      "tweet_id": "1234567890",
+      "text": "Hello Twitter!",
+      "author": {...},
+      "created_at": "2024-01-01T00:00:00Z",
+      "likes": 42,
+      "retweets": 10
+    },
+    ...
+  ],
+  "next_cursor": "tweet_1234567880"
+}
+```
+
+3. GET USER TWEETS
+```
+GET /api/users/johndoe/tweets?limit=20
+Response (200 OK):
+{
+  "tweets": [...],
+  "user": {
+    "user_id": "789",
+    "username": "johndoe",
+    "followers": 1000,
+    "following": 500
+  }
+}
+```
+
+4. LIKE TWEET
+```
+POST /api/tweets/1234567890/like
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "liked": true,
+  "likes_count": 43
+}
+```
+
+5. RETWEET
+```
+POST /api/tweets/1234567890/retweet
+Authorization: Bearer <JWT_TOKEN>
+
+Response (201 Created):
+{
+  "retweet_id": "9876543210",
+  "original_tweet_id": "1234567890"
+}
+```
+
+6. FOLLOW USER
+```
+POST /api/users/johndoe/follow
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "following": true,
+  "followers_count": 1001
+}
+```
+
+7. SEARCH TWEETS
+```
+GET /api/search?q=hello&limit=20
+Response (200 OK):
+{
+  "tweets": [...],
+  "total": 1000
+}
+```
+
+8. TRENDING TOPICS
+```
+GET /api/trending?location=US
+Response (200 OK):
+{
+  "trends": [
+    {
+      "hashtag": "#firsttweet",
+      "tweet_count": 10000,
+      "rank": 1
+    },
+    ...
+  ]
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - Tweet/retweet created
+204 No Content      - Tweet deleted
+400 Bad Request     - Invalid tweet (empty, too long)
+401 Unauthorized    - Invalid/missing JWT token
+403 Forbidden       - Can't access private account
+404 Not Found       - Tweet/user not found
+429 Too Many Requests - Rate limit (300 tweets/3 hours)
+
+================================================================================
+WEBSOCKET PROTOCOL (Real-time Updates)
+================================================================================
+
+CONNECTION:
+```
+ws://twitter.com/stream
+Authorization: Bearer <JWT_TOKEN>
+
+// Client subscribes to timeline updates
+{
+  "type": "subscribe",
+  "channel": "timeline"
+}
+
+// Server sends new tweets
+{
+  "type": "new_tweet",
+  "tweet": {
+    "tweet_id": "1234567890",
+    "text": "Hello!",
+    "author": {...}
+  }
+}
+
+// Client subscribes to notifications
+{
+  "type": "subscribe",
+  "channel": "notifications"
+}
+
+// Server sends notification
+{
+  "type": "notification",
+  "notification": {
+    "type": "like",
+    "user": "johndoe",
+    "tweet_id": "1234567890"
+  }
+}
+```
+
+================================================================================
+PAGINATION (Cursor-based)
+================================================================================
+
+WHY CURSOR-BASED (not offset)?
+- ✅ Consistent results (no duplicates/missing tweets)
+- ✅ Fast (uses index on tweet_id)
+- ❌ Can't jump to specific page
+
+```sql
+-- First page
+SELECT * FROM tweets
+WHERE user_id IN (following_list)
+ORDER BY created_at DESC
+LIMIT 20;
+
+-- Next page (cursor = last tweet_id from previous page)
+SELECT * FROM tweets
+WHERE user_id IN (following_list)
+  AND tweet_id < 'cursor_tweet_id'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: POST /api/tweets, GET /api/timeline, POST /api/tweets/:id/like,
+   POST /api/users/:id/follow, GET /api/trending
+
+Q2: How do you paginate timeline?
+A: Cursor-based pagination (tweet_id), not offset (faster, consistent)
+
+Q3: What status codes?
+A: 201 (tweet created), 200 (success), 429 (rate limit: 300 tweets/3 hours)
+
+Q4: How do you handle real-time updates?
+A: WebSocket for timeline updates, push notifications for mentions/likes
+
+Q5: How do you calculate trending?
+A: Count hashtag occurrences in last hour, rank by velocity (tweets/hour)
+
+Q6: What's the rate limit for tweets?
+A: 300 tweets per 3 hours (Twitter's actual limit)
+
+Q7: How do you prevent spam?
+A: Rate limiting, duplicate detection, ML-based spam filter
+
+Q8: How do you handle @mentions?
+A: Parse tweet text, extract @usernames, create notification records
+
+COST: ~$100K/month for 500M users, 500M tweets/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+└───────────────┘  └───────────────┘  └───────┬───────┘  └───────────────┘
+                                              │
+                                              ▼
+                                     ┌───────────────┐
+                                     │ Fan-out       │
+                                     │ Workers       │
+                                     └───────────────┘
+

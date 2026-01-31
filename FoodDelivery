@@ -1,0 +1,721 @@
+================================================================================
+FOOD DELIVERY - UBER EATS / DOORDASH
+================================================================================
+🟡 LEVEL 2 - MEDIUM (Real-time tracking, matching, geospatial)
+
+PROBLEM: Build food delivery platform like Uber Eats/DoorDash
+- Users order food from restaurants
+- Match orders with delivery drivers
+- Real-time tracking
+- Handle 1M orders/day
+
+KEY CHALLENGES:
+1. MATCHING: Match orders with nearby drivers
+2. REAL-TIME TRACKING: Track driver location
+3. ETA CALCULATION: Estimate delivery time
+4. SCALABILITY: 1M orders/day = 12 orders/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. ORDER PLACEMENT ⭐ CORE
+   - Browse restaurants
+   - Add items to cart
+   - Place order
+   - Payment processing
+
+2. ORDER MATCHING
+   - Find nearby available drivers
+   - Assign driver to order
+   - Driver accepts/rejects order
+
+3. REAL-TIME TRACKING
+   - Track driver location (GPS)
+   - Show ETA to customer
+   - Notify on status changes
+
+4. RESTAURANT MANAGEMENT
+   - Add menu items
+   - Update availability
+   - Accept/reject orders
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 1M orders/day (12 orders/sec)
+   - Support 100K active drivers
+   - Process 10K GPS updates/sec
+   - Horizontal scaling of services
+
+2. AVAILABILITY
+   - 99.95% uptime
+   - Multi-region deployment
+   - Graceful degradation (show cached restaurants if DB slow)
+
+3. CONSISTENCY
+   - Strong consistency for orders (prevent double-charging)
+   - Eventual consistency for driver location (acceptable 5s delay)
+   - Strong consistency for payments
+
+4. LATENCY
+   - Restaurant search: <500ms (p95)
+   - Order placement: <2s (p95)
+   - Driver matching: <5s (p95)
+   - GPS update processing: <1s (p95)
+
+5. DURABILITY
+   - Orders: Never lose data (replicate to 3+ nodes)
+   - Payments: ACID transactions
+   - GPS history: Store for 30 days
+
+6. SECURITY
+   - HTTPS for all traffic
+   - PCI DSS compliance for payments
+   - Authentication: OAuth 2.0 / JWT
+   - Driver background checks
+   - Rate limiting: 100 requests/min per user
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- Orders/day: 1M
+- Orders/sec: 1M / 86400 = 12 orders/sec
+- Active drivers: 100K
+- GPS updates: 100K drivers × 1 update/10 sec = 10K updates/sec
+
+STORAGE:
+- Orders: 1M × 1 KB × 365 = 365 GB/year
+- GPS locations: 10K updates/sec × 100 bytes × 86400 = 86.4 GB/day
+
+COST: ~$20K/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    │  (Customers, │
+                    │   Drivers)   │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Redis         │  │ Kafka         │  │ WebSocket     │
+│ (Orders)      │  │ (Driver Loc)  │  │ (Events)      │  │ (Tracking)    │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+GEOSPATIAL INDEXING FOR DRIVER MATCHING ⭐ INTERVIEW FAVORITE
+================================================================================
+
+PROBLEM: Find available drivers within 5 km of restaurant in <100ms
+
+GEOSPATIAL OPTIONS:
+
+OPTION 1: Redis Geo ⭐ RECOMMENDED FOR FOOD DELIVERY
+```
+// Update driver location every 10 seconds
+function updateDriverLocation(driverId, lat, lon, status):
+    // Store in Redis Geo (uses Geohash internally)
+    if status == "available":
+        redis.GEOADD("drivers:available", lon, lat, driverId)
+    else:
+        redis.ZREM("drivers:available", driverId)
+
+    // Store metadata
+    redis.HSET(f"driver:{driverId}", {
+        "lat": lat,
+        "lon": lon,
+        "status": status,
+        "rating": 4.7,
+        "current_order": null
+    })
+    redis.EXPIRE(f"driver:{driverId}", 300)  // 5 min TTL
+
+// Find nearby drivers for order
+function findNearbyDrivers(restaurantLat, restaurantLon, radius=5):
+    // GEORADIUS returns drivers within radius, sorted by distance
+    drivers = redis.GEORADIUS(
+        "drivers:available",
+        restaurantLon, restaurantLat,
+        radius, "km",
+        WITHDIST,  // Include distance
+        ASC,  // Nearest first
+        COUNT 10  // Top 10 drivers
+    )
+
+    // Enrich with metadata
+    result = []
+    for driver in drivers:
+        metadata = redis.HGETALL(f"driver:{driver.id}")
+        result.append({
+            "driver_id": driver.id,
+            "distance": driver.distance,
+            "rating": metadata["rating"],
+            "status": metadata["status"]
+        })
+
+    return result
+```
+
+TRADE-OFFS:
+✅ Ultra-fast: <1ms query
+✅ In-memory: Low latency
+✅ Built-in: No external library
+✅ Auto-sorted: By distance
+✅ TTL support: Auto-remove offline drivers
+❌ In-memory only: Not durable
+❌ Single-threaded: Redis bottleneck
+
+OPTION 2: Geohash + PostgreSQL (for durability)
+```
+-- Add geohash column
+ALTER TABLE drivers ADD COLUMN geohash VARCHAR(12);
+CREATE INDEX idx_geohash_status ON drivers(geohash, status);
+
+-- Update geohash on location change
+function updateDriverLocation(driverId, lat, lon, status):
+    geohash = geohash.encode(lat, lon, precision=6)  // ~1.2km
+    db.update("""
+        UPDATE drivers
+        SET latitude=?, longitude=?, geohash=?, status=?, updated_at=?
+        WHERE driver_id=?
+    """, lat, lon, geohash, status, now(), driverId)
+
+-- Find nearby drivers
+function findNearbyDrivers(restaurantLat, restaurantLon, radius=5):
+    centerHash = geohash.encode(restaurantLat, restaurantLon, precision=6)
+    neighbors = geohash.neighbors(centerHash)
+    neighbors.append(centerHash)
+
+    drivers = db.query("""
+        SELECT driver_id, latitude, longitude, rating,
+               ST_Distance_Sphere(
+                   point(longitude, latitude),
+                   point(?, ?)
+               ) AS distance
+        FROM drivers
+        WHERE geohash IN (?)
+        AND status = 'available'
+        AND updated_at > NOW() - INTERVAL 5 MINUTE
+        HAVING distance <= ?
+        ORDER BY distance
+        LIMIT 10
+    """, restaurantLon, restaurantLat, neighbors, radius * 1000)
+
+    return drivers
+```
+
+TRADE-OFFS:
+✅ Durable: Persisted to disk
+✅ Works with PostgreSQL
+✅ Good for historical queries
+❌ Slower: ~10-50ms query
+❌ Need to query 9 cells (center + 8 neighbors)
+
+OPTION 3: Hybrid (Redis + PostgreSQL) ⭐ BEST FOR PRODUCTION
+```
+// Write to both Redis (fast reads) and PostgreSQL (durability)
+function updateDriverLocation(driverId, lat, lon, status):
+    // Update Redis (for fast queries)
+    if status == "available":
+        redis.GEOADD("drivers:available", lon, lat, driverId)
+    else:
+        redis.ZREM("drivers:available", driverId)
+
+    // Update PostgreSQL (for durability)
+    geohash = geohash.encode(lat, lon, precision=6)
+    db.update("""
+        UPDATE drivers
+        SET latitude=?, longitude=?, geohash=?, status=?, updated_at=?
+        WHERE driver_id=?
+    """, lat, lon, geohash, status, now(), driverId)
+
+// Read from Redis (fast)
+function findNearbyDrivers(restaurantLat, restaurantLon, radius=5):
+    try:
+        return redis.GEORADIUS("drivers:available", restaurantLon, restaurantLat, radius, "km")
+    except:
+        // Fallback to PostgreSQL if Redis down
+        return findNearbyDriversFromDB(restaurantLat, restaurantLon, radius)
+```
+
+TRADE-OFFS:
+✅ Fast: Redis for reads
+✅ Durable: PostgreSQL for writes
+✅ Fault-tolerant: Fallback to DB
+❌ Write amplification: 2x writes
+
+OPTION 4: ElasticSearch ⚠️ ONLY FOR RESTAURANT SEARCH
+```
+// ElasticSearch is GOOD for searching restaurants, BAD for driver matching
+
+// Use Case 1: Search Restaurants (GOOD - Full-text search needed)
+function searchRestaurants(lat, lon, radius, searchText, cuisine):
+    query = {
+        "query": {
+            "bool": {
+                "must": [
+                    {
+                        "multi_match": {
+                            "query": searchText,  // "pizza" or "italian"
+                            "fields": ["name^3", "cuisine^2", "description"]
+                        }
+                    }
+                ],
+                "filter": [
+                    {
+                        "geo_distance": {
+                            "distance": f"{radius}km",
+                            "location": {"lat": lat, "lon": lon}
+                        }
+                    },
+                    {
+                        "term": {"cuisine": cuisine}
+                    }
+                ]
+            }
+        },
+        "sort": [
+            {"_score": {"order": "desc"}},
+            {"_geo_distance": {"location": {"lat": lat, "lon": lon}, "order": "asc"}}
+        ]
+    }
+
+    return elasticsearch.search(index="restaurants", body=query)
+
+// Use Case 2: Match Drivers (BAD - Real-time needed)
+function matchDriver(restaurantLat, restaurantLon):
+    // ❌ DON'T DO THIS - ElasticSearch too slow for real-time matching
+    query = {
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "geo_distance": {
+                            "distance": "5km",
+                            "location": {"lat": restaurantLat, "lon": restaurantLon}
+                        }
+                    },
+                    {
+                        "term": {"status": "available"}
+                    }
+                ]
+            }
+        }
+    }
+
+    return elasticsearch.search(index="drivers", body=query)  // ❌ 50-100ms, too slow!
+```
+
+ELASTICSEARCH INTERNALS ⭐ HOW IT WORKS
+```
+// ElasticSearch uses Geohash + BKD Tree internally!
+
+INDEXING A RESTAURANT:
+{
+  "name": "Pizza Palace",
+  "location": {"lat": 37.7749, "lon": -122.4194}
+}
+
+ELASTICSEARCH DOES:
+1. Encode to Geohash: "9q8yy9q8yy9q" (precision 12)
+2. Store in BKD Tree (Block KD-Tree, disk-based)
+3. Store "Pizza Palace" in inverted index for full-text search
+
+QUERYING:
+"pizza" + geo_distance: 5km from (37.7749, -122.4194)
+
+ELASTICSEARCH DOES:
+1. Full-text search: Query inverted index for "pizza"
+   → Returns [restaurant_1, restaurant_5, restaurant_10]
+
+2. Geo search: Calculate geohash cells covering 5km
+   → Query BKD Tree for candidates
+   → Filter by exact distance (Haversine)
+   → Returns [restaurant_1, restaurant_3, restaurant_5]
+
+3. Intersect results: [restaurant_1, restaurant_5]
+4. Rank by relevance + distance
+5. Return sorted results
+
+WHY GOOD FOR RESTAURANTS, BAD FOR DRIVERS?
+- Restaurants: Static (don't move), full-text search needed
+- Drivers: Dynamic (move every 10s), no full-text search needed
+- ElasticSearch: Optimized for search, not real-time updates
+- Redis Geo: Optimized for real-time, not search
+```
+
+INTERVIEWER: "ElasticSearch also uses Geohash, why not use it for drivers?"
+
+YOU SHOULD SAY:
+"Yes, ElasticSearch uses Geohash + BKD Tree internally, but:
+
+1. LATENCY:
+   - ElasticSearch: ~50-100ms (disk I/O + Lucene overhead)
+   - Redis Geo: <1ms (in-memory)
+   - Driver matching needs <100ms total, can't afford 50-100ms for geo!
+
+2. UPDATE FREQUENCY:
+   - Restaurants: Update rarely (static data)
+   - Drivers: Update every 10 seconds (dynamic data)
+   - ElasticSearch: Eventually consistent (1-2s delay)
+   - Redis Geo: Immediate updates
+
+3. USE CASE:
+   - Restaurants: Need full-text search ('pizza near me')
+   - Drivers: Just need proximity (no text search)
+   - ElasticSearch: Overkill for simple proximity
+
+So we use ElasticSearch for what it's good at (restaurant search) and
+Redis Geo for what it's good at (driver matching)!"
+
+TRADE-OFFS:
+✅ Good for restaurant search (full-text + geo)
+✅ Fuzzy matching ("piza" → "pizza")
+✅ Aggregations (show cuisine types)
+✅ Uses Geohash + BKD Tree internally (managed for you)
+❌ Too slow for driver matching (50-100ms vs Redis <1ms)
+❌ Eventually consistent (1-2s delay for driver locations)
+❌ No TTL (can't auto-remove offline drivers)
+❌ Disk-based (BKD Tree) vs Redis in-memory
+
+================================================================================
+WHY HYBRID APPROACH FOR FOOD DELIVERY? ⭐ CRITICAL INTERVIEW ANSWER
+================================================================================
+
+INTERVIEWER: "Why use different technologies for restaurants vs drivers?"
+
+YOU SHOULD SAY:
+
+"Excellent question! The key is DIFFERENT REQUIREMENTS:
+
+1. RESTAURANT SEARCH (Use ElasticSearch):
+   ✅ Users search 'best pizza near me' (full-text search needed)
+   ✅ Restaurants don't move (static data)
+   ✅ 1-2 second delay for new restaurants is OK
+   ✅ Need aggregations (show '50 Italian restaurants')
+   → ElasticSearch is PERFECT!
+
+2. DRIVER MATCHING (Use Redis Geo):
+   ✅ Drivers move every 10 seconds (dynamic data)
+   ✅ Need <100ms matching time (real-time)
+   ✅ No full-text search needed (just find nearby)
+   ✅ Need TTL (auto-remove offline drivers)
+   → Redis Geo is PERFECT!
+
+3. FOOD DELIVERY ARCHITECTURE:
+   - ElasticSearch: Restaurant search (static, full-text)
+   - Redis Geo: Driver matching (dynamic, real-time)
+   - PostgreSQL: Orders, payments (ACID, source of truth)
+   - Kafka: Stream events (order placed → match driver)
+
+4. DATA FLOW:
+   User searches 'pizza near me'
+   → ElasticSearch (full-text + geo search)
+   → Show restaurants
+
+   User places order
+   → PostgreSQL (save order, ACID)
+   → Kafka (trigger driver matching)
+   → Redis Geo (find nearby drivers in <1ms)
+   → Assign driver
+
+5. WHY THIS WORKS:
+   - ElasticSearch for what it's good at (search)
+   - Redis for what it's good at (real-time)
+   - PostgreSQL for what it's good at (transactions)
+   - Each tool does ONE thing well!"
+
+================================================================================
+DECISION MATRIX: FOOD DELIVERY SPECIFIC ⭐ MEMORIZE THIS
+================================================================================
+
+| Use Case | Technology | Why |
+|----------|-----------|-----|
+| **Search restaurants** | ElasticSearch | Full-text search ("pizza") |
+| **Match drivers** | Redis Geo | Real-time (<1ms) |
+| **Save orders** | PostgreSQL | ACID transactions |
+| **Process payments** | PostgreSQL | Strong consistency |
+| **Track driver location** | Redis Geo | Real-time updates |
+| **Search order history** | ElasticSearch | Full-text search |
+| **Analytics** | ElasticSearch | Aggregations |
+| **Cache popular searches** | Redis | Fast reads |
+
+RECOMMENDATION FOR FOOD DELIVERY: Hybrid Architecture ⭐ BEST
+1. ElasticSearch: Restaurant search (full-text + geo + aggregations)
+2. Redis Geo: Driver matching (real-time, <1ms)
+3. PostgreSQL: Orders, payments, users (ACID, source of truth)
+4. Redis: Cache (popular restaurant searches, user sessions)
+5. Kafka: Stream events (order placed → match driver → notify customer)
+
+================================================================================
+DEEP DIVE 1: ORDER MATCHING (DRIVER ASSIGNMENT)
+================================================================================
+
+PROBLEM: Match order with nearby available driver
+
+APPROACH: Geospatial Search + Scoring
+```
+function matchDriver(orderId, restaurantLat, restaurantLon):
+    // Get order details
+    order = db.query("SELECT * FROM orders WHERE order_id=?", orderId)
+
+    // Find nearby available drivers (within 5 km) using Redis Geo
+    drivers = redis.GEORADIUS("drivers:available", restaurantLon, restaurantLat, 5, "km", WITHDIST, ASC, COUNT 10)
+
+    if not drivers:
+        // No drivers available, retry later
+        kafka.publish("order.unmatched", {orderId})
+        return None
+
+    // Score drivers
+    scoredDrivers = []
+    for driver in drivers:
+        driverLoc = redis.geopos("drivers:available", driver.id)
+        distance = haversineDistance(restaurantLat, restaurantLon, driverLoc.lat, driverLoc.lon)
+        rating = driver.rating
+        
+        // Score = 0.7 * (1 / distance) + 0.3 * rating
+        score = 0.7 * (1 / distance) + 0.3 * rating
+        scoredDrivers.append((driver, score))
+    
+    // Sort by score, pick best driver
+    scoredDrivers.sort(key=lambda x: x[1], reverse=True)
+    bestDriver = scoredDrivers[0][0]
+    
+    // Assign order to driver
+    db.update("UPDATE orders SET driver_id=?, status='ASSIGNED' WHERE order_id=?", bestDriver.id, orderId)
+    
+    // Remove driver from available pool
+    redis.zrem("drivers:available", bestDriver.id)
+    
+    // Notify driver
+    websocket.send(bestDriver.id, {orderId, restaurantLat, restaurantLon})
+    
+    return bestDriver
+```
+
+================================================================================
+DEEP DIVE 2: REAL-TIME TRACKING (GPS)
+================================================================================
+
+PROBLEM: Track 100K drivers in real-time
+
+APPROACH: Redis Geospatial + WebSocket
+```
+// Driver sends GPS update every 10 seconds
+function updateDriverLocation(driverId, lat, lon):
+    // Store in Redis (geospatial index)
+    redis.geoadd("drivers:all", lon, lat, driverId)
+    
+    // Get active orders for this driver
+    orders = db.query("SELECT order_id, customer_id FROM orders WHERE driver_id=? AND status IN ('ASSIGNED', 'PICKED_UP')", driverId)
+    
+    // Notify customers
+    for order in orders:
+        // Calculate ETA
+        eta = calculateETA(lat, lon, order.delivery_lat, order.delivery_lon)
+        
+        // Send update to customer via WebSocket
+        websocket.send(order.customer_id, {
+            "driver_lat": lat,
+            "driver_lon": lon,
+            "eta": eta
+        })
+```
+
+ETA CALCULATION:
+```
+function calculateETA(driverLat, driverLon, destLat, destLon):
+    // Calculate distance
+    distance = haversineDistance(driverLat, driverLon, destLat, destLon)
+    
+    // Assume average speed: 30 km/h
+    avgSpeed = 30  // km/h
+    
+    // ETA in minutes
+    eta = (distance / avgSpeed) * 60
+    
+    return eta
+```
+
+TRADE-OFF:
+- ✅ Real-time updates
+- ✅ Scalable (Redis geospatial)
+- ❌ Approximate ETA (doesn't consider traffic)
+
+================================================================================
+DEEP DIVE 3: ORDER FLOW
+================================================================================
+
+ORDER STATES:
+1. PENDING: Order placed, waiting for restaurant
+2. CONFIRMED: Restaurant confirmed order
+3. PREPARING: Restaurant preparing food
+4. READY: Food ready for pickup
+5. ASSIGNED: Driver assigned
+6. PICKED_UP: Driver picked up food
+7. DELIVERED: Order delivered
+8. CANCELLED: Order cancelled
+
+ORDER FLOW:
+```
+function placeOrder(customerId, restaurantId, items):
+    orderId = generateId()
+    
+    // Create order
+    db.insert("INSERT INTO orders (order_id, customer_id, restaurant_id, items, status) VALUES (?, ?, ?, ?, 'PENDING')",
+              orderId, customerId, restaurantId, JSON.stringify(items))
+    
+    // Notify restaurant
+    websocket.send(restaurantId, {orderId, items})
+    
+    return orderId
+
+function confirmOrder(orderId):
+    // Restaurant confirms order
+    db.update("UPDATE orders SET status='CONFIRMED' WHERE order_id=?", orderId)
+    
+    // Notify customer
+    order = db.query("SELECT customer_id FROM orders WHERE order_id=?", orderId)
+    websocket.send(order.customer_id, {orderId, status: "CONFIRMED"})
+
+function markReady(orderId):
+    // Restaurant marks food ready
+    db.update("UPDATE orders SET status='READY' WHERE order_id=?", orderId)
+    
+    // Trigger driver matching
+    order = db.query("SELECT * FROM orders WHERE order_id=?", orderId)
+    matchDriver(orderId, order.restaurant_lat, order.restaurant_lon)
+
+function pickupOrder(orderId, driverId):
+    // Driver picks up food
+    db.update("UPDATE orders SET status='PICKED_UP' WHERE order_id=?", orderId)
+    
+    // Notify customer
+    order = db.query("SELECT customer_id FROM orders WHERE order_id=?", orderId)
+    websocket.send(order.customer_id, {orderId, status: "PICKED_UP"})
+
+function deliverOrder(orderId):
+    // Driver delivers food
+    db.update("UPDATE orders SET status='DELIVERED', delivered_at=? WHERE order_id=?", now(), orderId)
+    
+    // Notify customer
+    order = db.query("SELECT customer_id FROM orders WHERE order_id=?", orderId)
+    websocket.send(order.customer_id, {orderId, status: "DELIVERED"})
+    
+    // Mark driver as available
+    driver = db.query("SELECT driver_id FROM orders WHERE order_id=?", orderId)
+    redis.geoadd("drivers:available", driver.lon, driver.lat, driver.id)
+```
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE orders (
+    order_id BIGINT PRIMARY KEY,
+    customer_id BIGINT,
+    restaurant_id BIGINT,
+    driver_id BIGINT,
+    items JSON,
+    total_amount DECIMAL(10,2),
+    status VARCHAR(20),
+    created_at TIMESTAMP,
+    delivered_at TIMESTAMP,
+    INDEX idx_customer (customer_id),
+    INDEX idx_driver (driver_id),
+    INDEX idx_status (status)
+);
+
+CREATE TABLE restaurants (
+    restaurant_id BIGINT PRIMARY KEY,
+    name VARCHAR(255),
+    lat DECIMAL(9,6),
+    lon DECIMAL(9,6),
+    cuisine VARCHAR(50)
+);
+
+CREATE TABLE drivers (
+    driver_id BIGINT PRIMARY KEY,
+    name VARCHAR(255),
+    phone VARCHAR(20),
+    rating DECIMAL(3,2),
+    status VARCHAR(20)  -- "AVAILABLE", "BUSY", "OFFLINE"
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. PLACE ORDER
+POST /api/orders
+{
+  "restaurant_id": "rest_123",
+  "items": [{"item_id": "item_456", "quantity": 2}],
+  "delivery_address": {"lat": 37.7749, "lng": -122.4194}
+}
+Response (201): {"order_id": "order_789", "eta_minutes": 30, "total": 25.50}
+
+2. GET NEARBY RESTAURANTS
+GET /api/restaurants/nearby?lat=37.7749&lng=-122.4194&radius=5
+Response (200): {"restaurants": [...], "total": 50}
+
+3. TRACK ORDER
+GET /api/orders/order_789/track
+Response (200): {
+  "status": "in_transit",
+  "driver_location": {"lat": 37.7750, "lng": -122.4195},
+  "eta_minutes": 10
+}
+
+4. ACCEPT ORDER (Driver)
+POST /api/orders/order_789/accept
+Response (200): {"order_id": "order_789", "status": "accepted"}
+
+5. UPDATE DRIVER LOCATION
+POST /api/drivers/location
+{"lat": 37.7750, "lng": -122.4195}
+Response (204)
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 204 No Content, 404 Not Found, 422 No Drivers Available
+
+INTERVIEW Q&A:
+Q: How do you match orders with drivers?
+A: Query Redis Geo for nearby drivers, rank by distance + rating, send to top 3
+
+Q: How do you calculate ETA?
+A: Google Maps Distance Matrix API with current traffic
+
+Q: What API endpoints?
+A: POST /api/orders, GET /api/restaurants/nearby, GET /api/orders/:id/track,
+   POST /api/orders/:id/accept, POST /api/drivers/location
+
+COST: ~$20K/month for 1M orders/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

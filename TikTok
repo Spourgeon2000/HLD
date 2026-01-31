@@ -1,0 +1,603 @@
+================================================================================
+TIKTOK - HIGH LEVEL DESIGN (Video Feed + Recommendation Heavy)
+================================================================================
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (10 key points)
+4-6 min   | Non-Functional Requirements (7 key points)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Database Schema
+35-40 min | API Design
+40-50 min | Video Upload, Feed & Recommendation Flows
+50-60 min | Deep Dives & Scale
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30-45 seconds)
+================================================================================
+
+1. VIDEO UPLOAD
+   - Users upload short videos (15s-3min), max 500MB
+   - Support filters, effects, music overlay
+   - Process video (transcode, compress, generate thumbnails)
+
+2. VIDEO FEED (For You Page)
+   - Infinite scroll feed of personalized videos
+   - Autoplay next video, preload next 3 videos
+   - Swipe up/down to navigate
+
+3. RECOMMENDATION ENGINE ⭐ CORE FEATURE
+   - Personalized feed based on user behavior (watch time, likes, shares)
+   - Cold start problem: show trending/popular videos to new users
+   - Real-time updates based on user interactions
+
+4. INTERACTIONS
+   - Like, comment, share, save videos
+   - Follow/unfollow creators
+   - View creator profile and all their videos
+
+5. SEARCH & DISCOVERY
+   - Search videos by hashtags, sounds, creators
+   - Trending hashtags and sounds
+   - Explore page with curated content
+
+6. NOTIFICATIONS
+   - Push notifications for new followers, likes, comments
+   - In-app notifications
+
+7. ANALYTICS (for creators)
+   - View count, watch time, engagement rate
+   - Follower demographics
+
+8. CONTENT MODERATION
+   - Detect and remove inappropriate content (violence, nudity, hate speech)
+   - User reporting mechanism
+
+9. LIVE STREAMING (optional)
+   - Creators can go live
+   - Real-time chat during live streams
+
+10. MONETIZATION (optional)
+    - Ad insertion in feed
+    - Creator fund based on views
+
+
+================================================================================
+📚 DETAILED VERSION
+================================================================================
+
+1. VIDEO UPLOAD
+   - Users can upload videos from mobile/web (15 seconds to 3 minutes)
+   - Maximum file size: 500 MB
+   - Supported formats: MP4, MOV, AVI
+   - Users can apply filters, effects, stickers before upload
+   - Users can add background music from library
+   - Users can add captions, hashtags, location tags
+   - System transcodes video to multiple resolutions (360p, 480p, 720p, 1080p)
+   - System generates thumbnail from first frame or user-selected frame
+   - System extracts audio for sound library
+   - System performs content moderation (detect inappropriate content)
+
+2. VIDEO FEED (For You Page - FYP)
+   - Users see infinite scroll feed of personalized videos
+   - Videos autoplay when in viewport
+   - Users swipe up to see next video, swipe down to see previous
+   - System preloads next 3 videos for smooth experience
+   - Feed is personalized using recommendation algorithm
+   - Feed updates in real-time based on user interactions
+
+3. RECOMMENDATION ENGINE
+   - System recommends videos based on:
+     * User watch history (completed videos, watch time)
+     * User interactions (likes, shares, comments, saves)
+     * User follows (creators, hashtags, sounds)
+     * Video metadata (hashtags, sounds, captions)
+     * Video engagement (likes, shares, comments, watch time)
+     * User demographics (age, location, language)
+   - Cold start problem: Show trending/popular videos to new users
+   - Exploration vs Exploitation: Balance personalized vs diverse content
+   - Real-time updates: Adjust recommendations based on current session behavior
+   - A/B testing for recommendation algorithms
+
+4. INTERACTIONS
+   - Users can like videos (double-tap or heart button)
+   - Users can comment on videos (threaded comments)
+   - Users can share videos (to other platforms or within TikTok)
+   - Users can save videos to favorites
+   - Users can follow/unfollow creators
+   - Users can view creator profile (bio, follower count, videos)
+   - Users can duet or stitch videos (create response videos)
+
+5. SEARCH & DISCOVERY
+   - Users can search videos by keywords, hashtags, sounds, creators
+   - System shows trending hashtags and sounds
+   - System provides autocomplete suggestions
+   - Explore page shows curated content (trending, categories)
+   - Users can browse by category (comedy, dance, education, etc.)
+
+6. NOTIFICATIONS
+   - Push notifications for:
+     * New followers
+     * Likes on your videos
+     * Comments on your videos
+     * Mentions in comments
+     * New videos from followed creators
+   - In-app notification center
+   - Notification preferences (enable/disable per type)
+
+7. ANALYTICS FOR CREATORS
+   - View count per video
+   - Total watch time
+   - Engagement rate (likes, comments, shares per view)
+   - Follower growth over time
+   - Follower demographics (age, gender, location)
+   - Traffic sources (For You Page, Following, Search, Profile)
+
+8. CONTENT MODERATION
+   - Automated detection of inappropriate content:
+     * Violence, nudity, hate speech
+     * Copyright infringement
+     * Spam, scams
+   - Machine learning models for content classification
+   - User reporting mechanism
+   - Human moderators review flagged content
+   - Content removal or account suspension for violations
+
+9. LIVE STREAMING
+   - Creators can start live streams
+   - Real-time video streaming to viewers
+   - Real-time chat during live streams
+   - Viewers can send virtual gifts (monetization)
+   - Live stream notifications to followers
+
+10. MONETIZATION
+    - Ad insertion in video feed (every 5-10 videos)
+    - Creator fund: Pay creators based on views and engagement
+    - Brand partnerships and sponsored content
+    - Virtual gifts during live streams
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 20-30 seconds)
+================================================================================
+
+1. AVAILABILITY: 99.99% uptime
+2. LATENCY: Video load <2s, Feed load <500ms, Recommendation <100ms
+3. THROUGHPUT: 1 billion DAU, 100 million videos uploaded/day
+4. SCALABILITY: Handle 10 billion video views/day
+5. CONSISTENCY: Eventually consistent (acceptable for social media)
+6. DURABILITY: 99.999% for uploaded videos
+7. SECURITY: Content moderation, DDoS protection
+
+
+================================================================================
+SERVICE ARCHITECTURE
+================================================================================
+
+📌 ARCHITECTURE DIAGRAM
+================================================================================
+
+                                    ┌─────────────────┐
+                                    │   Mobile/Web    │
+                                    │     Client      │
+                                    └────────┬────────┘
+                                             │
+                                             ▼
+                                    ┌─────────────────┐
+                                    │   CDN (Videos)  │
+                                    │  CloudFront/    │
+                                    │   Cloudflare    │
+                                    └────────┬────────┘
+                                             │
+                                             ▼
+                            ┌────────────────────────────────┐
+                            │      Load Balancer (ALB)       │
+                            └────────────────┬───────────────┘
+                                             │
+                    ┌────────────────────────┼────────────────────────┐
+                    │                        │                        │
+                    ▼                        ▼                        ▼
+          ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+          │  Video Upload   │    │  Feed Service   │    │ Interaction     │
+          │    Service      │    │                 │    │   Service       │
+          └────────┬────────┘    └────────┬────────┘    └────────┬────────┘
+                   │                      │                       │
+                   │                      │                       │
+                   ▼                      ▼                       ▼
+          ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+          │   S3 (Raw       │    │ Recommendation  │    │  Redis Cache    │
+          │   Videos)       │    │    Service      │    │  (Counters)     │
+          └────────┬────────┘    └────────┬────────┘    └────────┬────────┘
+                   │                      │                       │
+                   │                      │                       │
+                   ▼                      ▼                       ▼
+          ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+          │  Kafka Cluster  │    │   Vector DB     │    │ InteractionDB   │
+          │ (video_uploaded)│    │  (Embeddings)   │    │  (Cassandra)    │
+          └────────┬────────┘    └─────────────────┘    └─────────────────┘
+                   │
+                   ▼
+          ┌─────────────────┐
+          │ Video Processing│
+          │    Service      │
+          │   (FFmpeg)      │
+          └────────┬────────┘
+                   │
+        ┌──────────┼──────────┐
+        │          │          │
+        ▼          ▼          ▼
+   ┌────────┐ ┌────────┐ ┌────────────┐
+   │S3 360p │ │S3 720p │ │  Content   │
+   │        │ │        │ │ Moderation │
+   └────────┘ └────────┘ └─────┬──────┘
+                                │
+                                ▼
+                         ┌─────────────┐
+                         │ VideoMetaDB │
+                         │(PostgreSQL) │
+                         └─────────────┘
+
+          ┌──────────────────────────────────────────┐
+          │  Supporting Services (Separate Layer)    │
+          ├──────────────────────────────────────────┤
+          │  • Search Service (Elasticsearch)        │
+          │  • Notification Service (FCM/APNS)       │
+          │  • Analytics Service (BigQuery)          │
+          │  • User Service (PostgreSQL)             │
+          └──────────────────────────────────────────┘
+
+
+CORE SERVICES:
+
+1. VIDEO UPLOAD SERVICE
+   - Handles video uploads (multipart upload for large files)
+   - Stores raw video in S3
+   - Publishes event to Kafka (topic: video_uploaded)
+
+2. VIDEO PROCESSING SERVICE
+   - Consumes from Kafka (topic: video_uploaded)
+   - Transcodes video to multiple resolutions (FFmpeg)
+   - Generates thumbnails
+   - Extracts audio for sound library
+   - Stores processed videos in S3
+   - Updates VideoMetaDB
+
+3. CONTENT MODERATION SERVICE
+   - Analyzes video content using ML models
+   - Detects inappropriate content
+   - Flags videos for human review
+   - Updates moderation status in VideoMetaDB
+
+4. FEED SERVICE
+   - Generates personalized feed for users
+   - Calls Recommendation Service for video ranking
+   - Caches feed in Redis (TTL: 5 min)
+   - Returns paginated results
+
+5. RECOMMENDATION SERVICE ⭐ CORE
+   - Computes personalized video recommendations
+   - Uses collaborative filtering + content-based filtering
+   - Real-time feature extraction from user interactions
+   - Batch processing for model training (daily)
+   - Stores user embeddings and video embeddings in Vector DB
+
+6. INTERACTION SERVICE
+   - Handles likes, comments, shares, saves
+   - Updates counters in Redis (for fast reads)
+   - Persists to InteractionDB asynchronously
+   - Publishes events to Kafka for recommendation updates
+
+7. NOTIFICATION SERVICE
+   - Consumes events from Kafka
+   - Sends push notifications (FCM/APNS)
+   - Stores notifications in NotificationDB
+
+8. SEARCH SERVICE
+   - Indexes videos in Elasticsearch
+   - Handles search queries
+   - Returns ranked results
+
+9. ANALYTICS SERVICE
+   - Tracks video views, watch time, engagement
+   - Aggregates metrics for creator dashboard
+   - Stores in data warehouse (BigQuery)
+
+10. CDN
+    - Serves videos to users (low latency)
+    - Caches popular videos at edge locations
+    - Reduces load on origin servers
+
+STORAGE:
+- VideoMetaDB (PostgreSQL) - video metadata
+- InteractionDB (Cassandra) - likes, comments, shares
+- UserDB (PostgreSQL) - user profiles, follows
+- RecommendationDB (Vector DB - Pinecone/Milvus) - embeddings
+- Cache (Redis) - feed, counters, hot data
+- S3 - raw and processed videos
+- Kafka - event streaming
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+1. VIDEOMETADB (PostgreSQL)
+   Table: videos
+   - video_id (UUID, PK)
+   - user_id (UUID, FK)
+   - title (TEXT)
+   - description (TEXT)
+   - hashtags (TEXT[])
+   - sound_id (UUID)
+   - duration (INT) - in seconds
+   - resolution (TEXT)
+   - file_size (BIGINT)
+   - s3_key (TEXT)
+   - thumbnail_url (TEXT)
+   - view_count (BIGINT)
+   - like_count (INT)
+   - comment_count (INT)
+   - share_count (INT)
+   - moderation_status (ENUM: PENDING, APPROVED, REJECTED)
+   - created_at (TIMESTAMP)
+   - updated_at (TIMESTAMP)
+
+   Indexes:
+   - (user_id, created_at DESC)
+   - (hashtags) - GIN index for array search
+   - (sound_id)
+   - (moderation_status, created_at)
+
+2. INTERACTIONDB (Cassandra)
+   Table: likes
+   - video_id (UUID, partition key)
+   - user_id (UUID, clustering key)
+   - created_at (TIMESTAMP)
+
+   Table: comments
+   - video_id (UUID, partition key)
+   - comment_id (UUID, clustering key)
+   - user_id (UUID)
+   - text (TEXT)
+   - parent_comment_id (UUID) - for threaded comments
+   - created_at (TIMESTAMP)
+
+3. USERDB (PostgreSQL)
+   Table: users
+   - user_id (UUID, PK)
+   - username (VARCHAR, UNIQUE)
+   - email (VARCHAR, UNIQUE)
+   - bio (TEXT)
+   - profile_pic_url (TEXT)
+   - follower_count (INT)
+   - following_count (INT)
+   - created_at (TIMESTAMP)
+
+   Table: follows
+   - follower_id (UUID, PK)
+   - followee_id (UUID, PK)
+   - created_at (TIMESTAMP)
+
+4. RECOMMENDATIONDB (Vector DB)
+   - user_embeddings: user_id → 128-dim vector
+   - video_embeddings: video_id → 128-dim vector
+
+
+================================================================================
+API DESIGN
+================================================================================
+
+1. UPLOAD VIDEO
+   POST /api/v1/videos/upload
+   Request: multipart/form-data (video file, metadata)
+   Response: {video_id, upload_status}
+
+2. GET FEED
+   GET /api/v1/feed
+   Query: page, limit
+   Response: {videos: [{video_id, url, metadata}], next_page}
+
+3. LIKE VIDEO
+   POST /api/v1/videos/{video_id}/like
+   Response: {success: true}
+
+4. SEARCH
+   GET /api/v1/search?q=hashtag&type=video
+   Response: {results: [{video_id, url, metadata}]}
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+📌 VIDEO UPLOAD FLOW DIAGRAM
+================================================================================
+
+User → Upload Service → S3 (Raw) → Kafka → Processing Service → S3 (Processed)
+                           ↓                                           ↓
+                      VideoMetaDB                              VideoMetaDB
+                    (status: PROCESSING)                      (status: READY)
+                                                                      ↓
+                                                          Content Moderation
+                                                                      ↓
+                                                              VideoMetaDB
+                                                          (status: APPROVED)
+
+
+📌 FEED GENERATION FLOW DIAGRAM
+================================================================================
+
+User → Feed Service → Redis Cache (check)
+                           ↓ (cache miss)
+                    Recommendation Service
+                           ↓
+                    Vector DB (embeddings)
+                           ↓
+                    Compute top 100 videos
+                           ↓
+                    Apply filters & ranking
+                           ↓
+                    Redis Cache (store, TTL: 5min)
+                           ↓
+                    Return top 10 videos
+                           ↓
+                    Client (preload next 3)
+
+
+📌 RECOMMENDATION PIPELINE DIAGRAM
+================================================================================
+
+Real-time Path:
+User Interaction → Kafka → Feature Extractor → Redis (hot features)
+                                                      ↓
+                                              Recommendation Service
+                                                      ↓
+                                              Vector DB (similarity search)
+                                                      ↓
+                                              Ranked video list
+
+Batch Path (Daily):
+User Interactions DB → Spark Job → Train ML Model → Update Embeddings
+                                                            ↓
+                                                      Vector DB
+
+
+FLOW 1: VIDEO UPLOAD
+1. User uploads video → Upload Service
+2. Upload Service stores raw video in S3
+3. Upload Service creates record in VideoMetaDB (status: PROCESSING)
+4. Upload Service publishes event to Kafka (topic: video_uploaded)
+5. Processing Service consumes event
+6. Processing Service transcodes video (FFmpeg)
+7. Processing Service stores processed videos in S3
+8. Processing Service updates VideoMetaDB (status: READY)
+9. Moderation Service analyzes video
+10. Moderation Service updates status (APPROVED/REJECTED)
+
+FLOW 2: FEED GENERATION
+1. User opens app → Feed Service
+2. Feed Service checks Redis cache for user feed
+3. If cache miss:
+   - Feed Service calls Recommendation Service
+   - Recommendation Service computes top 100 videos for user
+   - Feed Service caches in Redis (TTL: 5 min)
+4. Feed Service returns top 10 videos (paginated)
+5. Client preloads next 3 videos
+
+FLOW 3: RECOMMENDATION
+1. Recommendation Service maintains user embeddings and video embeddings
+2. For each user request:
+   - Fetch user embedding from Vector DB
+   - Find top K similar video embeddings (cosine similarity)
+   - Apply business rules (diversity, freshness, content moderation)
+   - Return ranked list of video IDs
+3. Batch job (daily):
+   - Train ML model on user interactions
+   - Update embeddings in Vector DB
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+Assumptions:
+- 1 billion DAU
+- Each user watches 50 videos/day
+- 100 million videos uploaded/day
+- Average video size: 50 MB (after compression)
+
+Storage:
+- Videos uploaded/day: 100M × 50 MB = 5 PB/day
+- Videos uploaded/year: 5 PB × 365 = 1.8 EB/year
+
+Bandwidth:
+- Video views/day: 1B users × 50 videos = 50 billion views/day
+- Bandwidth: 50B × 50 MB / 86400 sec = 29 PB/sec (CDN handles this)
+
+Compute:
+- Feed Service: 10,000 instances (100K QPS each)
+- Recommendation Service: 5,000 instances
+
+
+================================================================================
+DEEP DIVE: RECOMMENDATION ALGORITHM
+================================================================================
+
+APPROACH: Hybrid (Collaborative Filtering + Content-Based)
+
+1. COLLABORATIVE FILTERING
+   - User-based: Find similar users, recommend videos they liked
+   - Item-based: Find similar videos, recommend to users who liked similar videos
+   - Matrix Factorization: User-Video interaction matrix → embeddings
+
+2. CONTENT-BASED FILTERING
+   - Video features: hashtags, sounds, captions, visual features (CNN)
+   - User features: watch history, demographics, device type
+
+3. REAL-TIME FEATURES
+   - Current session behavior (videos watched, liked in last 10 min)
+   - Trending videos (high engagement in last hour)
+
+4. RANKING MODEL
+   - Two-stage ranking:
+     * Candidate Generation: Retrieve top 1000 videos (fast, approximate)
+     * Ranking: Re-rank top 1000 using complex ML model (LambdaMART, BERT)
+   - Features: user embedding, video embedding, engagement signals, freshness
+
+5. COLD START PROBLEM
+   - New users: Show trending/popular videos
+   - New videos: Show to small random sample, measure engagement, expand if good
+
+6. EXPLORATION VS EXPLOITATION
+   - 90% personalized (exploitation)
+   - 10% diverse/trending (exploration)
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. GET FEED
+GET /api/feed?user_id=user_123&limit=20
+Response (200): {"videos": [{"video_id": "vid_456", "url": "...", "likes": 1500, "views": 10000}]}
+
+2. UPLOAD VIDEO
+POST /api/videos
+Content-Type: multipart/form-data
+<video file>
+Response (201): {"video_id": "vid_456", "status": "processing"}
+
+3. LIKE VIDEO
+POST /api/videos/vid_456/like
+{"user_id": "user_123"}
+Response (200): {"likes": 1501}
+
+4. GET VIDEO
+GET /api/videos/vid_456
+Response (200): {"video_id": "vid_456", "url": "...", "likes": 1500, "views": 10000, "comments": 50}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you generate personalized feed?
+A: Collaborative filtering, content-based filtering, or ML model (two-tower model)
+
+Q: How do you handle video upload?
+A: Upload to S3, transcode to multiple resolutions (360p, 720p, 1080p), store in CDN
+
+Q: How do you track engagement?
+A: Kafka for real-time events (view, like, share), aggregate in ClickHouse
+
+Q: What API endpoints?
+A: GET /api/feed, POST /api/videos, POST /api/videos/:id/like, GET /api/videos/:id
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

@@ -1,0 +1,757 @@
+================================================================================
+DROPBOX - FILE STORAGE & SYNC SYSTEM
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Chunking, deduplication, conflict resolution)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Upload, Download, Sync)
+4-6 min   | Non-Functional Requirements (Reliability, Consistency)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: File Chunking & Deduplication
+35-45 min | Deep Dive: Sync Algorithm (Delta Sync)
+45-50 min | Deep Dive: Conflict Resolution
+50-55 min | Data Flows (Upload, Download, Sync)
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build cloud file storage like Dropbox/Google Drive
+- Users upload/download files
+- Files sync across multiple devices
+- Handle large files (GBs)
+- Detect and resolve conflicts (same file edited on 2 devices)
+- Efficient bandwidth usage (only sync changed parts)
+
+REAL-WORLD EXAMPLES:
+- Dropbox: 700M users, 2.3B files uploaded daily
+- Google Drive: 1B users
+- OneDrive: 250M users
+- iCloud Drive: 850M users
+
+KEY CHALLENGES:
+1. LARGE FILES: How to upload/download 10 GB files efficiently?
+2. DEDUPLICATION: Save storage (same file uploaded by 1000 users)
+3. SYNC: Only sync changed parts (not entire file)
+4. CONFLICTS: Same file edited on 2 devices simultaneously
+5. OFFLINE: Allow offline edits, sync when online
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. FILE OPERATIONS ⭐ CORE
+   - Upload files (up to 10 GB)
+   - Download files
+   - Delete files
+   - Rename/move files
+   - Create folders
+
+2. SYNC ACROSS DEVICES
+   - Automatic sync when file changes
+   - Sync only changed parts (delta sync)
+   - Handle offline edits
+   - Sync in background
+
+3. SHARING
+   - Share files/folders with other users
+   - Set permissions (view, edit)
+   - Generate shareable links
+
+4. VERSIONING
+   - Keep file history (last 30 days)
+   - Restore previous versions
+   - View version diffs
+
+5. CONFLICT RESOLUTION
+   - Detect conflicts (same file edited on 2 devices)
+   - Create conflict copies
+   - Allow user to resolve manually
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+1. RELIABILITY: 99.99% uptime (52 min downtime/year)
+2. DURABILITY: 11 nines (99.999999999%) - never lose files
+3. CONSISTENCY: Eventual consistency (sync within seconds)
+4. LATENCY: <2 seconds for small files, <1 min for large files
+5. BANDWIDTH: Minimize bandwidth (delta sync, compression)
+6. SCALABILITY: 100M users, 10 PB storage
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 100M users
+- Each user: 10 GB storage (average)
+- 10% active daily (10M users)
+- Each active user: 10 file changes/day
+
+TRAFFIC:
+- File changes/day: 10M users × 10 changes = 100M changes/day
+- File changes/sec: 100M / 86400 = 1.2K changes/sec
+- Peak (3x): 3.6K changes/sec
+
+STORAGE:
+- Total: 100M users × 10 GB = 1 PB (1000 TB)
+- With 3x replication: 3 PB
+- With deduplication (50% savings): 1.5 PB
+
+BANDWIDTH:
+- Average file size: 1 MB
+- Upload bandwidth: 1.2K files/sec × 1 MB = 1.2 GB/sec = 9.6 Gbps
+- With delta sync (10% of file changes): 960 Mbps
+
+COST:
+- Storage: 1.5 PB × $23/TB/month = $34.5K/month
+- Bandwidth: 960 Mbps × $0.09/GB = $25K/month
+- Servers: 100 instances (c5.2xlarge) - $30K/month
+- Total: ~$90K/month
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+HIGH-LEVEL ARCHITECTURE:
+================================================================================
+
+                    ┌──────────────┐
+                    │  Clients     │
+                    │  (Desktop/   │
+                    │   Mobile)    │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Service 1 │  │ API Service 2 │  │ API Service 3 │
+│ (Metadata)    │  │ (Metadata)    │  │ (Metadata)    │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ S3 (Blocks)   │  │ Message Queue │
+│ (Metadata)    │  │ (File chunks) │  │ (Kafka)       │
+└───────────────┘  └───────────────┘  └───────┬───────┘
+                                              │
+                                              ▼
+                                     ┌───────────────┐
+                                     │ Sync Workers  │
+                                     │ (Notify       │
+                                     │  clients)     │
+                                     └───────────────┘
+
+
+COMPONENTS:
+1. API Service: Handle file operations (upload, download, metadata)
+2. PostgreSQL: Store metadata (file names, paths, versions, chunks)
+3. S3: Store file chunks (actual data)
+4. Kafka: Message queue for sync notifications
+5. Sync Workers: Notify clients when files change
+
+
+================================================================================
+DEEP DIVE 1: FILE CHUNKING & DEDUPLICATION
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: How to efficiently store and transfer large files?
+
+NAIVE APPROACH: Store entire file as single blob
+```
+function uploadFile(file):
+    fileId = generateId()
+    s3.put(fileId, file.data)
+    db.insert("INSERT INTO files (file_id, name, size) VALUES (?, ?, ?)", fileId, file.name, file.size)
+```
+
+PROBLEMS:
+- Large files (10 GB) take forever to upload
+- If upload fails at 99%, must restart from 0%
+- Same file uploaded by 1000 users = 1000 copies (waste storage)
+- Small change (1 byte) requires re-uploading entire file
+
+
+SOLUTION: File Chunking ⭐ STANDARD
+```
+function uploadFile(file):
+    // Split file into 4 MB chunks
+    chunks = splitIntoChunks(file.data, chunkSize=4MB)
+
+    chunkIds = []
+    for chunk in chunks:
+        // Hash chunk (for deduplication)
+        chunkHash = sha256(chunk)
+
+        // Check if chunk already exists
+        existing = db.query("SELECT chunk_id FROM chunks WHERE hash=?", chunkHash)
+
+        if existing:
+            chunkIds.append(existing.chunk_id)  // Reuse existing chunk
+        else:
+            // Upload new chunk
+            chunkId = generateId()
+            s3.put(chunkId, chunk)
+            db.insert("INSERT INTO chunks (chunk_id, hash, size) VALUES (?, ?, ?)", chunkId, chunkHash, len(chunk))
+            chunkIds.append(chunkId)
+
+    // Store file metadata
+    fileId = generateId()
+    db.insert("INSERT INTO files (file_id, name, size, chunk_ids) VALUES (?, ?, ?, ?)",
+              fileId, file.name, file.size, JSON.stringify(chunkIds))
+```
+
+BENEFITS:
+- ✅ Resumable uploads (if chunk 50 fails, resume from chunk 50)
+- ✅ Deduplication (same chunk uploaded once, referenced multiple times)
+- ✅ Parallel uploads (upload multiple chunks simultaneously)
+- ✅ Delta sync (only upload changed chunks)
+
+EXAMPLE:
+- File: 100 MB, split into 25 chunks (4 MB each)
+- User A uploads file → 25 chunks stored
+- User B uploads same file → 0 chunks stored (all chunks already exist!)
+- Storage savings: 100 MB (50% deduplication across all users)
+
+
+CHUNK SIZE TRADE-OFF:
+- Small chunks (1 MB): More deduplication, more metadata overhead
+- Large chunks (10 MB): Less deduplication, less metadata overhead
+- Optimal: 4 MB (Dropbox uses 4 MB)
+
+
+DATABASE SCHEMA:
+```sql
+-- Files table
+CREATE TABLE files (
+    file_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    name VARCHAR(255),
+    path VARCHAR(1000),
+    size BIGINT,
+    chunk_ids JSON,  -- Array of chunk IDs
+    version INT,
+    created_at TIMESTAMP,
+    updated_at TIMESTAMP,
+    INDEX idx_user_path (user_id, path)
+);
+
+-- Chunks table
+CREATE TABLE chunks (
+    chunk_id BIGINT PRIMARY KEY,
+    hash VARCHAR(64),  -- SHA-256 hash
+    size INT,
+    ref_count INT,     -- Number of files referencing this chunk
+    created_at TIMESTAMP,
+    UNIQUE INDEX idx_hash (hash)
+);
+```
+
+
+================================================================================
+DEEP DIVE 2: SYNC ALGORITHM (DELTA SYNC)
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: User edits 1 byte in 10 GB file. How to sync efficiently?
+
+NAIVE APPROACH: Re-upload entire file
+- Bandwidth: 10 GB
+- Time: 10 GB / 10 Mbps = 1.3 hours (unacceptable!)
+
+SOLUTION: Delta Sync (only sync changed chunks)
+```
+function syncFile(fileId):
+    // Get local file metadata
+    localFile = getLocalFile(fileId)
+    localChunks = computeChunks(localFile.data)
+
+    // Get remote file metadata
+    remoteFile = api.getFileMetadata(fileId)
+    remoteChunks = remoteFile.chunk_ids
+
+    // Find changed chunks (compare hashes)
+    changedChunks = []
+    for i in range(len(localChunks)):
+        if localChunks[i].hash != remoteChunks[i].hash:
+            changedChunks.append(i)
+
+    // Upload only changed chunks
+    for chunkIndex in changedChunks:
+        chunk = localChunks[chunkIndex]
+        api.uploadChunk(fileId, chunkIndex, chunk.data)
+
+    // Update file metadata
+    api.updateFileMetadata(fileId, localChunks)
+```
+
+EXAMPLE:
+- File: 10 GB (2500 chunks × 4 MB)
+- User edits 1 byte in chunk 500
+- Only chunk 500 is re-uploaded (4 MB)
+- Bandwidth savings: 10 GB → 4 MB (99.96% reduction!)
+
+
+SYNC PROTOCOL:
+1. Client watches file system for changes
+2. On change, compute chunk hashes
+3. Send hashes to server
+4. Server compares with stored hashes
+5. Server responds with list of changed chunks
+6. Client uploads only changed chunks
+7. Server updates metadata, notifies other clients
+
+
+CONFLICT DETECTION:
+```
+function uploadChunk(fileId, chunkIndex, chunkData, expectedVersion):
+    // Get current file version
+    file = db.query("SELECT version FROM files WHERE file_id=?", fileId)
+
+    if file.version != expectedVersion:
+        // Conflict! File was modified by another client
+        return {status: "CONFLICT", currentVersion: file.version}
+
+    // No conflict, proceed with upload
+    chunkHash = sha256(chunkData)
+    chunkId = uploadToS3(chunkData)
+
+    // Update file metadata (atomic)
+    db.update("UPDATE files SET chunk_ids[?]=?, version=version+1 WHERE file_id=? AND version=?",
+              chunkIndex, chunkId, fileId, expectedVersion)
+
+    return {status: "SUCCESS", newVersion: file.version + 1}
+```
+
+
+================================================================================
+DEEP DIVE 3: CONFLICT RESOLUTION
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: Same file edited on 2 devices simultaneously
+
+SCENARIO:
+- User has file "report.txt" on laptop and phone
+- Laptop offline: User edits file → "Version A"
+- Phone offline: User edits file → "Version B"
+- Both devices come online → Conflict!
+
+SOLUTION 1: Last-Write-Wins (LWW)
+```
+function resolveConflict(fileId, versionA, versionB):
+    if versionA.timestamp > versionB.timestamp:
+        return versionA  // Keep newer version
+    else:
+        return versionB
+```
+
+TRADE-OFF:
+- ✅ Simple
+- ❌ Loses data (older version discarded)
+
+
+SOLUTION 2: Conflict Copies (Dropbox approach) ⭐ STANDARD
+```
+function resolveConflict(fileId, versionA, versionB):
+    // Keep both versions
+    // Original file: Version A (first to reach server)
+    // Conflict copy: Version B (renamed)
+
+    conflictFileName = f"{versionB.name} (conflicted copy {timestamp})"
+
+    // Create conflict copy
+    db.insert("INSERT INTO files (user_id, name, path, chunk_ids) VALUES (?, ?, ?, ?)",
+              versionB.user_id, conflictFileName, versionB.path, versionB.chunk_ids)
+
+    // Notify user
+    notifyUser(versionB.user_id, f"Conflict detected: {conflictFileName} created")
+```
+
+TRADE-OFF:
+- ✅ No data loss
+- ✅ User can manually merge
+- ❌ Requires user intervention
+
+
+SOLUTION 3: Operational Transform (Google Docs approach)
+- Complex algorithm to merge changes
+- Works for text files, not binary files
+- Overkill for file sync (use for collaborative editing)
+
+
+OUR CHOICE: Conflict Copies
+- Reason: Simple, no data loss
+- Trade-off: User must manually resolve
+
+
+================================================================================
+DATA FLOWS & TRADE-OFFS
+================================================================================
+
+UPLOAD FLOW:
+1. User saves file → Client detects change
+2. Client computes chunk hashes
+3. Client sends hashes to server
+4. Server responds with list of missing chunks
+5. Client uploads missing chunks to S3
+6. Client updates file metadata
+7. Server publishes event to Kafka
+8. Sync workers notify other clients
+
+DOWNLOAD FLOW:
+1. Client receives sync notification
+2. Client fetches file metadata
+3. Client compares local chunks with remote chunks
+4. Client downloads missing chunks from S3
+5. Client reconstructs file from chunks
+
+SYNC FLOW:
+1. Client A edits file → Uploads changed chunks
+2. Server updates metadata, increments version
+3. Server publishes event to Kafka
+4. Sync worker receives event
+5. Sync worker notifies Client B (via WebSocket)
+6. Client B downloads changed chunks
+7. Client B updates local file
+
+
+================================================================================
+MONITORING & COST
+================================================================================
+
+KEY METRICS:
+- Upload/download throughput
+- Deduplication ratio (storage savings)
+- Sync latency (time from edit to sync)
+- Conflict rate
+- Storage usage per user
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. UPLOAD FILE
+```
+POST /api/files/upload
+Content-Type: multipart/form-data
+Authorization: Bearer <JWT_TOKEN>
+
+Request:
+--boundary
+Content-Disposition: form-data; name="file"; filename="document.pdf"
+Content-Type: application/pdf
+
+<binary data>
+--boundary
+Content-Disposition: form-data; name="path"
+
+/Documents/document.pdf
+--boundary--
+
+Response (201 Created):
+{
+  "file_id": "file_abc123",
+  "path": "/Documents/document.pdf",
+  "size": 1048576,
+  "hash": "sha256_hash_here",
+  "version": 1,
+  "uploaded_at": "2024-01-01T00:00:00Z"
+}
+
+Response (409 Conflict) - File already exists:
+{
+  "error": "file_exists",
+  "message": "File already exists. Use PUT to update.",
+  "existing_file": {
+    "file_id": "file_abc123",
+    "version": 1
+  }
+}
+```
+
+2. DOWNLOAD FILE
+```
+GET /api/files/download?path=/Documents/document.pdf
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="document.pdf"
+ETag: "sha256_hash_here"
+
+<binary data>
+
+Response (304 Not Modified) - If client sends If-None-Match header:
+// Empty body, client uses cached version
+```
+
+3. GET FILE METADATA
+```
+GET /api/files/metadata?path=/Documents/document.pdf
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "file_id": "file_abc123",
+  "path": "/Documents/document.pdf",
+  "size": 1048576,
+  "hash": "sha256_hash_here",
+  "version": 3,
+  "created_at": "2024-01-01T00:00:00Z",
+  "modified_at": "2024-01-05T00:00:00Z",
+  "is_folder": false,
+  "shared": false
+}
+```
+
+4. LIST FOLDER
+```
+GET /api/files/list?path=/Documents&limit=100
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "entries": [
+    {
+      "file_id": "file_abc123",
+      "name": "document.pdf",
+      "path": "/Documents/document.pdf",
+      "size": 1048576,
+      "is_folder": false,
+      "modified_at": "2024-01-01T00:00:00Z"
+    },
+    {
+      "file_id": "folder_xyz789",
+      "name": "Projects",
+      "path": "/Documents/Projects",
+      "is_folder": true,
+      "modified_at": "2024-01-02T00:00:00Z"
+    }
+  ],
+  "has_more": false
+}
+```
+
+5. GET FILE CHANGES (Delta Sync)
+```
+GET /api/files/delta?cursor=cursor_abc123
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "entries": [
+    {
+      "path": "/Documents/new_file.pdf",
+      "action": "added",
+      "file_id": "file_new123",
+      "hash": "sha256_hash"
+    },
+    {
+      "path": "/Documents/old_file.pdf",
+      "action": "deleted"
+    },
+    {
+      "path": "/Documents/updated_file.pdf",
+      "action": "modified",
+      "file_id": "file_upd456",
+      "hash": "new_sha256_hash"
+    }
+  ],
+  "cursor": "cursor_xyz789",
+  "has_more": false
+}
+```
+
+6. SHARE FILE
+```
+POST /api/files/share
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "path": "/Documents/document.pdf",
+  "permission": "view",  // view, edit
+  "expires_at": "2024-12-31T23:59:59Z"  // Optional
+}
+
+Response (201 Created):
+{
+  "share_id": "share_abc123",
+  "share_url": "https://dropbox.com/s/abc123/document.pdf",
+  "permission": "view",
+  "created_at": "2024-01-01T00:00:00Z"
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - File uploaded/shared
+204 No Content      - File deleted
+304 Not Modified    - File unchanged (ETag match)
+400 Bad Request     - Invalid file path
+401 Unauthorized    - Invalid/missing JWT
+403 Forbidden       - No permission to access file
+404 Not Found       - File not found
+409 Conflict        - File conflict (simultaneous edits)
+413 Payload Too Large - File > storage quota
+507 Insufficient Storage - User quota exceeded
+
+================================================================================
+DELTA SYNC PROTOCOL
+================================================================================
+
+CLIENT-SERVER SYNC:
+```
+1. Client requests changes since last sync
+   GET /api/files/delta?cursor=last_cursor
+
+2. Server returns list of changes
+   {
+     "entries": [
+       {"path": "/file.txt", "action": "modified", "hash": "new_hash"},
+       {"path": "/deleted.txt", "action": "deleted"}
+     ],
+     "cursor": "new_cursor"
+   }
+
+3. Client downloads only changed files
+   GET /api/files/download?path=/file.txt
+   If-None-Match: old_hash
+
+4. Server returns file only if hash changed
+   200 OK + file data (if changed)
+   304 Not Modified (if unchanged)
+
+5. Client updates local files
+   - Download modified files
+   - Delete deleted files
+   - Update cursor for next sync
+```
+
+CHUNKED UPLOAD (Large Files):
+```
+POST /api/files/upload/start
+{
+  "path": "/large_file.zip",
+  "size": 1073741824  // 1 GB
+}
+
+Response:
+{
+  "upload_id": "upload_abc123",
+  "chunk_size": 4194304  // 4 MB chunks
+}
+
+// Upload chunks
+PUT /api/files/upload/chunk
+{
+  "upload_id": "upload_abc123",
+  "chunk_index": 0,
+  "data": "<base64_encoded_chunk>"
+}
+
+// Finish upload
+POST /api/files/upload/finish
+{
+  "upload_id": "upload_abc123"
+}
+```
+
+================================================================================
+CONFLICT RESOLUTION
+================================================================================
+
+CONFLICT DETECTION:
+```python
+def upload_file(user_id, path, content, client_version):
+    # Get current server version
+    server_file = db.query("SELECT version, hash FROM files WHERE user_id=? AND path=?",
+                           user_id, path)
+
+    if server_file and server_file.version != client_version:
+        # Conflict detected!
+        return {
+            "error": "conflict",
+            "server_version": server_file.version,
+            "client_version": client_version
+        }, 409
+
+    # No conflict, save file
+    new_version = (server_file.version + 1) if server_file else 1
+    db.execute("UPDATE files SET content=?, version=?, hash=? WHERE user_id=? AND path=?",
+               content, new_version, hash(content), user_id, path)
+
+    return {"version": new_version}, 200
+```
+
+CONFLICT RESOLUTION STRATEGIES:
+1. **Last Write Wins** - Overwrite with latest version
+2. **Keep Both** - Save as "file (conflicted copy).txt"
+3. **Manual Merge** - User chooses which version to keep
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: POST /api/files/upload, GET /api/files/download, GET /api/files/delta,
+   GET /api/files/list, POST /api/files/share
+
+Q2: How does delta sync work?
+A: Client sends cursor, server returns changes since cursor (added/modified/deleted),
+   client downloads only changed files
+
+Q3: How do you handle large files?
+A: Chunked upload (4 MB chunks), resume on failure, parallel chunk upload
+
+Q4: How do you detect conflicts?
+A: Compare client version with server version, return 409 if mismatch
+
+Q5: How do you resolve conflicts?
+A: Keep both versions - save as "file (conflicted copy).txt"
+
+Q6: How do you deduplicate files?
+A: Hash-based deduplication - store each unique hash once, reference count
+
+Q7: What status code for conflict?
+A: 409 Conflict
+
+Q8: How do you optimize bandwidth?
+A: Delta sync (only changed files), compression, chunking, deduplication
+
+COST: ~$90K/month for 100M users, 1.5 PB storage
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

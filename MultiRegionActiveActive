@@ -1,0 +1,647 @@
+================================================================================
+MULTI-REGION ACTIVE-ACTIVE SYSTEM
+================================================================================
+🔴 LEVEL 4 - GOOGLE/UBER HARD (CAP theorem, conflict resolution, global consistency)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Global availability)
+4-6 min   | Non-Functional Requirements (CAP theorem!)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Conflict Resolution & Consistency
+35-40 min | Database Replication Strategy
+40-50 min | Data Flows (Write, Read, Conflict Resolution)
+50-60 min | Deep Dives (CAP theorem, Split-brain, Failover)
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build a globally distributed system with active-active architecture
+- Users in US, EU, Asia can read/write to nearest region
+- All regions are active (no passive standby)
+- Data replicates across regions
+- System continues working even if entire region fails
+
+REAL-WORLD EXAMPLES:
+- Netflix: Multi-region for global availability
+- Amazon: Active-active across regions
+- Google: Global infrastructure with regional failover
+
+KEY CHALLENGES:
+1. CAP theorem: Can't have Consistency + Availability + Partition tolerance
+2. Conflict resolution: Concurrent writes to same data in different regions
+3. Network latency: Cross-region replication takes 100-500ms
+4. Split-brain: What if regions can't communicate?
+5. Data sovereignty: Some data must stay in specific regions (GDPR)
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. MULTI-REGION DEPLOYMENT ⭐ CORE
+   - Deploy in 3+ regions: US-East, US-West, EU, Asia
+   - Each region can handle full traffic independently
+   - No single point of failure
+
+2. GLOBAL ROUTING
+   - Route users to nearest region (lowest latency)
+   - Automatic failover if region is down
+   - Health checks every 30 seconds
+
+3. DATA REPLICATION
+   - Asynchronous replication across regions
+   - Eventual consistency (typically <1 second)
+   - Conflict resolution for concurrent writes
+
+4. REGIONAL FAILOVER
+   - If region fails, route traffic to next nearest region
+   - RTO (Recovery Time Objective): <1 minute
+   - RPO (Recovery Point Objective): <10 seconds of data loss
+
+5. DATA SOVEREIGNTY
+   - EU user data stays in EU (GDPR compliance)
+   - Option to pin data to specific region
+   - Cross-region replication only for non-sensitive data
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. AVAILABILITY: 99.99% per region, 99.999% globally (5 nines)
+2. LATENCY: <50ms for reads (local region), <500ms for writes (cross-region)
+3. CONSISTENCY: Eventual consistency (strong consistency optional)
+4. PARTITION TOLERANCE: System works even if regions can't communicate
+5. CONFLICT RESOLUTION: Last-write-wins (LWW) or CRDT
+6. FAILOVER TIME: <1 minute (automatic)
+7. DATA LOSS: <10 seconds (RPO)
+8. SCALABILITY: Handle 1M requests/sec globally
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 3 regions: US, EU, Asia
+- 100M users globally (40M US, 30M EU, 30M Asia)
+- Each user makes 10 requests/day
+- 80% reads, 20% writes
+- Average request size: 1KB
+
+TRAFFIC:
+- Total: 100M × 10 = 1B requests/day = 11.5K requests/sec
+- Per region: ~4K requests/sec
+- Peak (3x): 35K requests/sec globally, 12K per region
+
+STORAGE:
+- User data: 100M × 10KB = 1 TB
+- With 3x replication (across regions): 3 TB
+- Logs/analytics: 10 TB/year
+
+BANDWIDTH:
+- Reads: 11.5K × 0.8 × 1KB = 9.2 MB/sec = 74 Mbps
+- Writes: 11.5K × 0.2 × 1KB = 2.3 MB/sec = 18 Mbps
+- Cross-region replication: 2.3 MB/sec × 2 regions = 4.6 MB/sec = 37 Mbps
+- Total: 129 Mbps (very manageable)
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+GLOBAL VIEW:
+================================================================================
+
+                         ┌─────────────────────┐
+                         │  Global DNS (Route53)│
+                         │  (Geo-routing)       │
+                         └──────────┬───────────┘
+                                    │
+        ┌───────────────────────────┼───────────────────────────┐
+        │                           │                           │
+        ▼                           ▼                           ▼
+┌───────────────┐           ┌───────────────┐           ┌───────────────┐
+│  US REGION    │◄─────────►│  EU REGION    │◄─────────►│ ASIA REGION   │
+│  (Active)     │  Async    │  (Active)     │  Async    │  (Active)     │
+│               │  Repl     │               │  Repl     │               │
+└───────────────┘           └───────────────┘           └───────────────┘
+
+
+SINGLE REGION VIEW (US):
+================================================================================
+
+                    ┌──────────────┐
+                    │  US Clients  │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+
+
+
+================================================================================
+DEEP DIVE: CAP THEOREM
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+CAP THEOREM STATES: You can only have 2 out of 3:
+- Consistency (C): All nodes see same data at same time
+- Availability (A): Every request gets a response (success or failure)
+- Partition Tolerance (P): System works even if network partitions occur
+
+IN MULTI-REGION ACTIVE-ACTIVE:
+- Partition tolerance is REQUIRED (regions can lose connectivity)
+- Must choose between Consistency and Availability
+
+OUR CHOICE: AP (Availability + Partition Tolerance)
+- Reason: Global availability is more important than strong consistency
+- Trade-off: Eventual consistency (data may be stale for <1 second)
+- Use case: Social media, e-commerce (acceptable to show slightly stale data)
+
+WHEN TO CHOOSE CP (Consistency + Partition Tolerance):
+- Banking systems (can't show wrong balance)
+- Inventory systems (can't oversell)
+- Implementation: Synchronous replication, sacrifice availability during partition
+
+
+EXAMPLE SCENARIO:
+================================================================================
+
+SITUATION: Network partition between US and EU regions
+
+AP SYSTEM (Our choice):
+1. US region continues serving US users
+2. EU region continues serving EU users
+3. Both regions accept writes independently
+4. When partition heals, resolve conflicts
+5. Result: 100% availability, eventual consistency
+
+CP SYSTEM (Alternative):
+1. Detect partition
+2. Only one region (primary) accepts writes
+3. Other region (secondary) becomes read-only or unavailable
+4. When partition heals, sync data
+5. Result: Strong consistency, reduced availability
+
+
+================================================================================
+DEEP DIVE: CONFLICT RESOLUTION
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: Concurrent writes to same data in different regions
+
+EXAMPLE:
+- Time 0: User profile has email = "old@example.com"
+- Time 1: US region updates email to "us@example.com"
+- Time 1: EU region updates email to "eu@example.com" (simultaneously)
+- Time 2: Replication happens - which email wins?
+
+SOLUTION 1: Last-Write-Wins (LWW) ⭐ MOST COMMON
+- Each write has timestamp (Lamport clock or vector clock)
+- During conflict, keep write with latest timestamp
+- If timestamps equal, use region ID as tiebreaker
+
+IMPLEMENTATION:
+```
+{
+  "email": "us@example.com",
+  "timestamp": 1706700000,
+  "regionId": "us-east-1"
+}
+
+vs
+
+{
+  "email": "eu@example.com",
+  "timestamp": 1706700000,
+  "regionId": "eu-west-1"
+}
+
+Result: "us@example.com" wins (us-east-1 < eu-west-1 lexicographically)
+```
+
+TRADE-OFF:
+- ✅ Simple to implement
+- ✅ Deterministic (all regions converge to same value)
+- ❌ One write is lost (user in EU loses their update)
+
+
+SOLUTION 2: CRDT (Conflict-free Replicated Data Types)
+- Data structure that automatically resolves conflicts
+- Examples: Counter (add-only), Set (add/remove), Register (LWW)
+- Guarantees eventual consistency without coordination
+
+EXAMPLE: Shopping cart (add-only set)
+- US region: Add item A
+- EU region: Add item B
+- After replication: Cart has both A and B (no conflict!)
+
+TRADE-OFF:
+- ✅ No data loss
+- ✅ Automatic conflict resolution
+- ❌ More complex to implement
+- ❌ Not suitable for all data types
+
+
+SOLUTION 3: Application-Level Conflict Resolution
+- Store both conflicting values
+- Let user choose which one to keep
+- Example: Dropbox shows "conflicted copy"
+
+TRADE-OFF:
+- ✅ No data loss
+- ✅ User has control
+- ❌ Poor user experience (user has to resolve manually)
+
+
+OUR CHOICE: Hybrid approach
+- User profile updates: LWW (acceptable to lose one update)
+- Shopping cart: CRDT (can't lose items)
+- Critical data (payments): Synchronous replication (no conflicts)
+
+
+================================================================================
+DEEP DIVE: VECTOR CLOCKS
+================================================================================
+
+PROBLEM: How to determine causality in distributed system?
+
+NAIVE APPROACH: Use wall-clock timestamps
+- Problem: Clocks drift (US server clock may be ahead of EU server)
+- Result: Wrong conflict resolution
+
+SOLUTION: Vector Clocks
+- Each region maintains counter for all regions
+- Increment own counter on each write
+- Include vector clock with each write
+
+EXAMPLE:
+```
+Initial state: {us: 0, eu: 0, asia: 0}
+
+US writes: {us: 1, eu: 0, asia: 0}
+EU writes: {us: 0, eu: 1, asia: 0}  (concurrent with US write)
+
+After replication:
+US receives EU write: {us: 1, eu: 1, asia: 0}  (merge)
+EU receives US write: {us: 1, eu: 1, asia: 0}  (merge)
+
+Result: Detect concurrent writes, apply conflict resolution
+```
+
+COMPARISON:
+- If V1[i] ≤ V2[i] for all i → V1 happened before V2
+- If V1[i] > V2[i] for some i and V1[j] < V2[j] for some j → Concurrent
+
+TRADE-OFF:
+- ✅ Accurate causality tracking
+- ✅ Detects concurrent writes
+- ❌ Vector size grows with number of regions (3 regions = 3 integers)
+
+
+================================================================================
+DEEP DIVE: SPLIT-BRAIN PROBLEM
+================================================================================
+
+PROBLEM: Network partition causes regions to think they're the only active region
+
+SCENARIO:
+1. US and EU regions lose connectivity
+2. Both think the other is down
+3. Both promote themselves to "primary"
+4. Both accept writes independently
+5. When partition heals, data conflicts!
+
+SOLUTION 1: Quorum-based approach
+- Require majority of regions to agree before accepting writes
+- Example: 3 regions, need 2 to agree
+- If US can't reach EU/Asia, it becomes read-only
+
+IMPLEMENTATION:
+```
+function canAcceptWrites():
+    reachableRegions = countReachableRegions()
+    totalRegions = 3
+    return reachableRegions > totalRegions / 2
+```
+
+TRADE-OFF:
+- ✅ Prevents split-brain
+- ❌ Reduces availability (if 2 regions down, system is read-only)
+
+
+SOLUTION 2: Witness/Tiebreaker
+- Deploy lightweight "witness" service in neutral region
+- Witness doesn't store data, just votes on which region is primary
+- Example: 2 regions (US, EU) + 1 witness (Asia)
+
+TRADE-OFF:
+- ✅ Prevents split-brain with minimal overhead
+- ❌ Witness is single point of failure (but lightweight, easy to replicate)
+
+
+SOLUTION 3: Accept split-brain, resolve conflicts later (Our choice)
+- Allow both regions to accept writes during partition
+- Use conflict resolution (LWW, CRDT) when partition heals
+- Acceptable for non-critical data
+
+TRADE-OFF:
+- ✅ Maximum availability
+- ❌ Potential data conflicts (but rare in practice)
+
+
+================================================================================
+DATABASE REPLICATION STRATEGY
+================================================================================
+
+OPTION 1: Primary-Primary (Multi-Master) Replication
+- Each region has primary database
+- All primaries accept writes
+- Asynchronous replication between primaries
+
+PROS:
+- ✅ Low latency writes (local region)
+- ✅ High availability (any region can accept writes)
+
+CONS:
+- ❌ Conflict resolution needed
+- ❌ Complex to implement
+
+IMPLEMENTATION:
+- PostgreSQL with BDR (Bi-Directional Replication)
+- MySQL with Galera Cluster
+- Custom replication with Kafka CDC
+
+
+OPTION 2: Primary-Replica (Master-Slave) Replication
+- One region has primary (accepts writes)
+- Other regions have replicas (read-only)
+- Asynchronous replication from primary to replicas
+
+PROS:
+- ✅ No conflicts (single source of truth)
+- ✅ Simple to implement
+
+CONS:
+- ❌ High latency writes (must go to primary region)
+- ❌ Lower availability (if primary fails, need failover)
+
+
+OUR CHOICE: Primary-Primary with Conflict Resolution
+- Reason: Low latency writes, high availability
+- Trade-off: Complexity of conflict resolution
+
+
+================================================================================
+CHANGE DATA CAPTURE (CDC) FOR REPLICATION
+================================================================================
+
+APPROACH: Use Kafka for cross-region replication
+
+STEP 1: Capture changes from database
+- Use Debezium (Kafka Connect) to capture PostgreSQL WAL (Write-Ahead Log)
+- Every INSERT/UPDATE/DELETE becomes Kafka event
+
+STEP 2: Publish to Kafka topic
+- Topic: "db-changes-us"
+- Partition by primary key (ensures ordering per row)
+
+STEP 3: Replicate to other regions
+- Kafka MirrorMaker replicates topic to EU/Asia Kafka clusters
+- Latency: 100-500ms (cross-region network)
+
+STEP 4: Apply changes to other regions
+- Kafka consumer in EU/Asia reads events
+- Applies changes to local database
+- Conflict resolution if needed
+
+BENEFITS:
+- ✅ Decoupled (database doesn't know about replication)
+- ✅ Replay capability (can rebuild database from Kafka log)
+- ✅ Audit trail (all changes logged)
+
+TRADE-OFF:
+- ❌ Additional infrastructure (Kafka cluster)
+- ❌ Eventual consistency (100-500ms lag)
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+📌 WRITE FLOW (Cross-Region Replication)
+================================================================================
+
+STEP 1: User in US writes data
+- POST /api/users/{userId}
+- Body: {email: "new@example.com"}
+
+STEP 2: US API server processes request
+- Validate request
+- Write to local PostgreSQL (US region)
+- Return success to user (low latency: ~50ms)
+
+STEP 3: CDC captures change
+- Debezium reads PostgreSQL WAL
+- Creates Kafka event: {userId, email, timestamp, regionId: "us"}
+
+STEP 4: Kafka replicates to other regions
+- MirrorMaker copies event to EU/Asia Kafka clusters
+- Latency: 100-500ms (cross-region network)
+
+STEP 5: EU/Asia apply change
+- Kafka consumer reads event
+- Check for conflicts (compare timestamps)
+- If no conflict: Apply change to local PostgreSQL
+- If conflict: Resolve using LWW or CRDT
+
+STEP 6: Eventual consistency achieved
+- All regions have same data (within 1 second)
+
+
+📌 READ FLOW (Local Region)
+================================================================================
+
+STEP 1: User in EU reads data
+- GET /api/users/{userId}
+
+STEP 2: EU API server processes request
+- Check local Redis cache
+- Cache hit (90%): Return immediately (latency: 1ms)
+- Cache miss (10%): Query local PostgreSQL (latency: 10ms)
+
+STEP 3: Return data to user
+- HTTP 200 OK
+- Total latency: <50ms (local region)
+
+
+📌 FAILOVER FLOW (Region Failure)
+================================================================================
+
+STEP 1: US region fails (entire data center down)
+- Health checks detect failure (30 seconds)
+- DNS/Load balancer stops routing to US
+
+STEP 2: Route US users to EU region
+- Global DNS updates (TTL: 60 seconds)
+- Users automatically routed to EU
+- Latency increases (US→EU: +100ms) but system still works
+
+STEP 3: US region recovers
+- Health checks detect recovery
+- Sync data from EU (catch up on missed writes)
+- DNS routes traffic back to US
+- RTO (Recovery Time Objective): <2 minutes
+
+
+================================================================================
+TRADE-OFFS & DESIGN DECISIONS
+================================================================================
+
+1. EVENTUAL CONSISTENCY vs STRONG CONSISTENCY
+   ✅ Chosen: Eventual consistency
+   - Reason: Global availability more important than instant consistency
+   - Trade-off: Data may be stale for <1 second
+   - Use case: Social media, e-commerce
+
+2. ASYNC REPLICATION vs SYNC REPLICATION
+   ✅ Chosen: Async replication
+   - Reason: Low latency writes (don't wait for cross-region replication)
+   - Trade-off: Potential data loss if region fails before replication
+   - Mitigation: RPO <10 seconds (acceptable)
+
+3. LWW vs CRDT (for conflict resolution)
+   ✅ Chosen: Hybrid (LWW for most data, CRDT for specific use cases)
+   - Reason: LWW is simpler, CRDT for critical data (shopping cart)
+   - Trade-off: LWW may lose one concurrent write
+
+4. QUORUM vs NO QUORUM (for split-brain)
+   ✅ Chosen: No quorum (accept split-brain, resolve later)
+   - Reason: Maximum availability
+   - Trade-off: Potential conflicts (but rare)
+
+5. KAFKA vs DATABASE REPLICATION (for CDC)
+   ✅ Chosen: Kafka
+   - Reason: Decoupled, replay capability, audit trail
+   - Trade-off: Additional infrastructure
+
+
+================================================================================
+MONITORING & OBSERVABILITY
+================================================================================
+
+KEY METRICS:
+- Replication lag (time between write in US and apply in EU)
+- Conflict rate (% of writes that conflict)
+- Failover time (time to detect and route around failed region)
+- Cross-region latency (network latency between regions)
+- Data consistency (% of data that matches across regions)
+
+ALERTS:
+- Replication lag > 5 seconds (HIGH)
+- Conflict rate > 1% (MEDIUM)
+- Region unreachable > 1 minute (CRITICAL)
+- Cross-region latency > 1 second (MEDIUM)
+
+DASHBOARDS:
+- Real-time replication lag per region
+- Conflict resolution metrics
+- Regional health status
+- Traffic distribution across regions
+
+
+================================================================================
+CAPACITY PLANNING
+================================================================================
+
+COMPUTE (per region):
+- API servers: 10 instances (c5.xlarge) - $1.5K/month
+- Kafka cluster: 3 brokers (m5.large) - $500/month
+- Total per region: ~$2K/month
+- Total (3 regions): ~$6K/month
+
+STORAGE (per region):
+- PostgreSQL: 1 TB - $100/month
+- Kafka: 500 GB (7 days retention) - $50/month
+- Total per region: ~$150/month
+- Total (3 regions): ~$450/month
+
+NETWORK:
+- Cross-region replication: 37 Mbps × 2 regions = 74 Mbps
+- Cost: $0.02/GB × 74 Mbps × 86400 sec/day × 30 days = $2K/month
+
+TOTAL COST: ~$8.5K/month for 3-region active-active
+
+
+================================================================================
+ADVANCED TOPICS (BONUS)
+================================================================================
+
+1. DATA SOVEREIGNTY (GDPR)
+   - EU user data must stay in EU
+   - Implementation: Tag data with region, don't replicate sensitive data
+   - Trade-off: Can't serve EU users from US during EU outage
+
+2. GLOBAL TRANSACTIONS
+   - Use 2-Phase Commit (2PC) for critical transactions
+   - Example: Money transfer between US and EU accounts
+   - Trade-off: Higher latency, lower availability
+
+3. CONSENSUS PROTOCOLS
+   - Paxos/Raft for strong consistency
+   - Use for critical data (inventory, payments)
+   - Trade-off: Higher latency, more complex
+
+4. MULTI-REGION KAFKA
+   - Kafka clusters in each region
+   - MirrorMaker for cross-region replication
+   - Exactly-once semantics (idempotent producers)
+
+5. DISASTER RECOVERY
+   - Regular backups to S3 (cross-region replication)
+   - Point-in-time recovery (PITR)
+   - RTO: <5 minutes, RPO: <1 minute
+
+================================================================================
+INTERVIEW Q&A ⭐ INTERVIEW FAVORITE
+================================================================================
+
+Q: What is active-active?
+A: All regions accept writes simultaneously (vs active-passive where only one region writes)
+
+Q: How do you handle conflicts?
+A: Last-write-wins (LWW) with timestamps, or CRDT for conflict-free resolution
+
+Q: How do you replicate data?
+A: Asynchronous replication via Kafka or database replication (MySQL binlog, Postgres WAL)
+
+Q: What is the latency between regions?
+A: 50-200ms depending on distance (US-East to US-West = 70ms, US to Europe = 100ms)
+
+Q: How do you route users?
+A: GeoDNS routes to nearest region, or sticky sessions to same region
+
+Q: What if a region fails?
+A: Traffic automatically routes to other regions (RTO <5 min)
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+

@@ -1,0 +1,521 @@
+================================================================================
+NETFLIX - VIDEO STREAMING PLATFORM
+================================================================================
+🟡 LEVEL 2 - MEDIUM (Video streaming, CDN, recommendations, encoding)
+
+PROBLEM: Build video streaming service like Netflix
+- 250M users, 1B hours watched/day
+- Adaptive bitrate streaming
+- Personalized recommendations
+- Global CDN for low latency
+
+KEY CHALLENGES:
+1. VIDEO ENCODING: Transcode to multiple formats (4K, 1080p, 720p, 480p)
+2. CDN: Serve videos globally with <2 second startup
+3. RECOMMENDATIONS: Personalized suggestions (80% of views from recommendations)
+4. SCALABILITY: 1B hours/day = 11.6M hours/sec
+5. COST: Bandwidth is expensive ($0.05/GB)
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. VIDEO STREAMING ⭐ CORE
+   - Stream videos (not download)
+   - Adaptive bitrate (HLS/DASH)
+   - Resume playback
+   - Download for offline viewing
+
+2. CONTENT MANAGEMENT
+   - Upload videos (content providers)
+   - Organize into categories, genres
+   - Add metadata (title, description, cast)
+
+3. RECOMMENDATIONS
+   - Personalized homepage
+   - "Because you watched X"
+   - Trending now
+   - Continue watching
+
+4. USER MANAGEMENT
+   - Multiple profiles per account
+   - Watch history
+   - Watchlist
+   - Parental controls
+
+5. SEARCH
+   - Search by title, actor, genre
+   - Autocomplete
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 100M daily active users
+   - Support 2.3K concurrent video streams/sec
+   - CDN for global distribution
+
+2. AVAILABILITY
+   - 99.99% uptime (52 minutes downtime/year)
+   - Multi-region deployment
+   - CDN with 95%+ cache hit rate
+
+3. LATENCY
+   - Video start: <2s (p95)
+   - Seek/skip: <1s (p95)
+   - API response: <200ms (p95)
+
+4. BANDWIDTH
+   - 2.3K hours/sec × 5 Mbps = 11.5 Gbps
+   - CDN handles 95% (10.9 Gbps)
+   - Origin: 5% (575 Mbps)
+
+5. DURABILITY
+   - Videos: Store in S3 (99.999999999% durability)
+   - User data: Replicate to 3+ nodes
+
+6. QUALITY
+   - Adaptive bitrate (240p to 4K)
+   - Buffer ahead to prevent stuttering
+   - Smooth playback (no buffering)
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+ASSUMPTIONS:
+- 250M users, 40% active daily (100M users)
+- Each active user: 2 hours watched/day
+- Average video: 1 hour, 3 GB (1080p)
+
+TRAFFIC:
+- Hours watched/day: 100M users × 2 hours = 200M hours/day
+- Hours watched/sec: 200M / 86400 = 2.3K hours/sec
+- Videos/sec: 2.3K videos/sec (1 hour each)
+
+STORAGE:
+- Videos: 10K movies + 5K TV shows (100 episodes each) = 510K videos
+- Per video: 3 GB × 4 resolutions = 12 GB
+- Total: 510K × 12 GB = 6.12 PB
+
+BANDWIDTH:
+- Download: 2.3K videos/sec × 3 GB / 3600 sec = 1.9 GB/sec = 15.2 Gbps
+- With CDN (95% cache hit): 760 Mbps
+
+COST:
+- Storage: 6.12 PB × $23/TB/month = $140K/month
+- Bandwidth: 15.2 Gbps × $0.05/GB = $2M/month
+- CDN: $10M/month
+- Servers: 500 instances - $150K/month
+- Total: ~$12.3M/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   CDN (CloudFront)     │
+              │   (95% cache hit)      │
+              └────────────┬───────────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Origin Servers       │
+              │   (S3 + CloudFront)    │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Service   │  │ PostgreSQL    │  │ S3 (Videos)   │
+│ (Metadata)    │  │ (Metadata)    │  │               │
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: VIDEO ENCODING & ADAPTIVE BITRATE
+================================================================================
+
+ENCODING PIPELINE:
+```
+function encodeVideo(videoId):
+    original = s3.get(f"videos/{videoId}/original.mp4")
+    
+    // Encode to multiple resolutions
+    resolutions = [
+        {name: "4K", width: 3840, height: 2160, bitrate: "15000k"},
+        {name: "1080p", width: 1920, height: 1080, bitrate: "5000k"},
+        {name: "720p", width: 1280, height: 720, bitrate: "2500k"},
+        {name: "480p", width: 854, height: 480, bitrate: "1000k"}
+    ]
+    
+    for resolution in resolutions:
+        encoded = ffmpeg.encode(original, resolution)
+        
+        // Generate HLS playlist
+        hlsPlaylist = ffmpeg.generateHLS(encoded, segmentDuration=10)
+        
+        // Upload to S3
+        s3.put(f"videos/{videoId}/{resolution.name}/playlist.m3u8", hlsPlaylist)
+        s3.put(f"videos/{videoId}/{resolution.name}/segments/", encoded.segments)
+```
+
+ADAPTIVE BITRATE STREAMING (HLS):
+- Client measures bandwidth every 10 seconds
+- Switches resolution dynamically
+- No buffering, smooth playback
+
+================================================================================
+DEEP DIVE 2: CDN & CACHING
+================================================================================
+
+CDN STRATEGY:
+- 95% cache hit ratio (most popular content cached)
+- Edge locations worldwide (low latency)
+- Cache popular content proactively
+
+```
+function getCDNUrl(videoId, resolution):
+    // Check if video is in CDN cache
+    cdnUrl = f"https://cdn.netflix.com/videos/{videoId}/{resolution}/playlist.m3u8"
+    
+    // If not cached, CDN fetches from origin (S3)
+    // Then caches for future requests
+    
+    return cdnUrl
+```
+
+CACHE WARMING:
+```
+// Pre-populate CDN with popular content
+function warmCache():
+    popularVideos = db.query("SELECT video_id FROM videos ORDER BY view_count DESC LIMIT 1000")
+    
+    for videoId in popularVideos:
+        for resolution in ["1080p", "720p", "480p"]:
+            cdn.prefetch(f"videos/{videoId}/{resolution}/")
+```
+
+================================================================================
+DEEP DIVE 3: RECOMMENDATIONS
+================================================================================
+
+COLLABORATIVE FILTERING:
+```
+function getRecommendations(userId):
+    // Get user's watch history
+    watchedVideos = db.query("SELECT video_id, rating FROM views WHERE user_id=?", userId)
+    
+    // Find similar users (matrix factorization)
+    similarUsers = mlModel.findSimilarUsers(userId, watchedVideos)
+    
+    // Get videos watched by similar users
+    recommendations = db.query("SELECT video_id, AVG(rating) as score FROM views WHERE user_id IN (?) AND video_id NOT IN (?) GROUP BY video_id ORDER BY score DESC LIMIT 20", similarUsers, watchedVideos)
+    
+    return recommendations
+```
+
+CONTENT-BASED FILTERING:
+```
+function getRecommendations(userId):
+    // Get user's favorite genres
+    favoriteGenres = db.query("SELECT genre FROM videos v JOIN views vw ON v.video_id = vw.video_id WHERE vw.user_id=? AND vw.rating >= 4", userId)
+    
+    // Find videos in favorite genres
+    recommendations = db.query("SELECT video_id FROM videos WHERE genre IN (?) ORDER BY rating DESC LIMIT 20", favoriteGenres)
+    
+    return recommendations
+```
+
+HYBRID APPROACH (Netflix uses this):
+- Combine collaborative + content-based + trending
+- Use deep learning model (neural networks)
+- Personalize for each user
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE videos (
+    video_id BIGINT PRIMARY KEY,
+    title VARCHAR(255),
+    description TEXT,
+    genre VARCHAR(50),
+    duration INT,
+    rating DECIMAL(3,1),
+    view_count BIGINT,
+    created_at TIMESTAMP
+);
+
+CREATE TABLE views (
+    view_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    video_id BIGINT,
+    watch_time INT,
+    rating INT,
+    created_at TIMESTAMP,
+    INDEX idx_user (user_id),
+    INDEX idx_video (video_id)
+);
+
+CREATE TABLE users (
+    user_id BIGINT PRIMARY KEY,
+    email VARCHAR(255),
+    subscription_tier VARCHAR(20),
+    created_at TIMESTAMP
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. GET VIDEO DETAILS
+```
+GET /api/videos/tt1234567
+
+Response (200 OK):
+{
+  "video_id": "tt1234567",
+  "title": "Stranger Things",
+  "description": "A group of kids in a small town...",
+  "genre": ["Sci-Fi", "Horror", "Drama"],
+  "duration": 3600,
+  "rating": 8.7,
+  "year": 2016,
+  "cast": ["Millie Bobby Brown", "Finn Wolfhard"],
+  "thumbnail": "https://cdn.netflix.com/tt1234567_thumb.jpg",
+  "video_urls": {
+    "4K": "https://cdn.netflix.com/tt1234567/4K/master.m3u8",
+    "1080p": "https://cdn.netflix.com/tt1234567/1080p/master.m3u8",
+    "720p": "https://cdn.netflix.com/tt1234567/720p/master.m3u8"
+  }
+}
+```
+
+2. GET RECOMMENDATIONS
+```
+GET /api/recommendations?user_id=123&limit=20
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "recommendations": [
+    {
+      "video_id": "tt7654321",
+      "title": "Dark",
+      "thumbnail": "https://cdn.netflix.com/tt7654321_thumb.jpg",
+      "match_score": 95,
+      "reason": "Because you watched Stranger Things"
+    },
+    ...
+  ]
+}
+```
+
+3. START PLAYBACK
+```
+POST /api/playback/start
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "video_id": "tt1234567",
+  "profile_id": "profile_456",
+  "quality": "1080p"
+}
+
+Response (200 OK):
+{
+  "playback_id": "playback_abc123",
+  "video_url": "https://cdn.netflix.com/tt1234567/1080p/master.m3u8",
+  "resume_position": 1234,  // seconds (if previously watched)
+  "subtitles": [
+    {"language": "en", "url": "https://cdn.netflix.com/tt1234567/en.vtt"},
+    {"language": "es", "url": "https://cdn.netflix.com/tt1234567/es.vtt"}
+  ]
+}
+```
+
+4. UPDATE PLAYBACK POSITION
+```
+POST /api/playback/progress
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "playback_id": "playback_abc123",
+  "position": 1500,  // seconds
+  "duration": 3600
+}
+
+Response (204 No Content)
+```
+
+5. SEARCH
+```
+GET /api/search?q=stranger+things&limit=10
+
+Response (200 OK):
+{
+  "results": [
+    {
+      "video_id": "tt1234567",
+      "title": "Stranger Things",
+      "type": "series",
+      "thumbnail": "https://cdn.netflix.com/tt1234567_thumb.jpg"
+    },
+    ...
+  ]
+}
+```
+
+6. GET CONTINUE WATCHING
+```
+GET /api/continue-watching?profile_id=profile_456
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "videos": [
+    {
+      "video_id": "tt1234567",
+      "title": "Stranger Things S01E03",
+      "thumbnail": "https://cdn.netflix.com/tt1234567_thumb.jpg",
+      "progress": 0.65,  // 65% watched
+      "position": 1234
+    },
+    ...
+  ]
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - Playback session created
+204 No Content      - Progress updated
+400 Bad Request     - Invalid video format
+401 Unauthorized    - Invalid/expired subscription
+403 Forbidden       - Content not available in region
+404 Not Found       - Video not found
+451 Unavailable For Legal Reasons - Geo-blocked content
+
+================================================================================
+HLS STREAMING PROTOCOL
+================================================================================
+
+MASTER PLAYLIST:
+```
+GET /tt1234567/master.m3u8
+
+Response (200 OK):
+Content-Type: application/vnd.apple.mpegurl
+
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160
+4K/playlist.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+1080p/playlist.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+720p/playlist.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480
+480p/playlist.m3u8
+```
+
+QUALITY PLAYLIST:
+```
+GET /tt1234567/1080p/playlist.m3u8
+
+Response (200 OK):
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:10
+#EXTINF:10.0,
+segment_0.ts
+#EXTINF:10.0,
+segment_1.ts
+...
+#EXT-X-ENDLIST
+```
+
+CLIENT BEHAVIOR:
+1. Request master.m3u8
+2. Measure bandwidth
+3. Select appropriate quality (e.g., 1080p)
+4. Download segments sequentially
+5. Monitor bandwidth, switch quality if needed
+
+================================================================================
+PLAYBACK TRACKING
+================================================================================
+
+```python
+@app.route("/api/playback/progress", methods=["POST"])
+def update_progress():
+    data = request.json
+    playback_id = data["playback_id"]
+    position = data["position"]
+
+    # Update in Redis (fast writes)
+    redis.hset(f"playback:{playback_id}", "position", position)
+    redis.hset(f"playback:{playback_id}", "last_updated", time.time())
+
+    # Async write to database (batch every 30 seconds)
+    if position % 30 == 0:
+        kafka.publish("playback.progress", {
+            "playback_id": playback_id,
+            "user_id": current_user.id,
+            "video_id": data["video_id"],
+            "position": position,
+            "timestamp": time.time()
+        })
+
+    return "", 204
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: GET /api/videos/:id, GET /api/recommendations, POST /api/playback/start,
+   POST /api/playback/progress, GET /api/search
+
+Q2: How does adaptive bitrate work?
+A: HLS - client measures bandwidth, selects quality from master playlist,
+   downloads 10-second segments, switches quality dynamically
+
+Q3: What video qualities do you support?
+A: 4K (3840x2160), 1080p, 720p, 480p
+
+Q4: How do you track playback position?
+A: Update Redis every second, batch write to DB every 30 seconds
+
+Q5: How do recommendations work?
+A: Hybrid approach - collaborative filtering + content-based + deep learning
+
+Q6: What's the CDN cache hit ratio?
+A: 95% (most popular content cached at edge locations)
+
+Q7: How do you handle geo-blocking?
+A: Check user's IP location, return 451 if content not available in region
+
+Q8: How long does encoding take?
+A: ~1x video duration (1-hour video = 1 hour to encode all qualities)
+
+COST: ~$12.3M/month for 250M users, 200M hours watched/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

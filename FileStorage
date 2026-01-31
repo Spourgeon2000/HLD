@@ -1,0 +1,340 @@
+================================================================================
+FILE STORAGE - DISTRIBUTED FILE SYSTEM
+================================================================================
+🟢 LEVEL 1 - EASY (Upload, download, metadata, replication)
+
+PROBLEM: Build distributed file storage like HDFS/GFS
+- Store large files (GBs)
+- Distribute across multiple servers
+- Replicate for durability
+- Handle 10K files/sec
+
+KEY CHALLENGES:
+1. DISTRIBUTION: Split files across servers
+2. REPLICATION: Replicate for durability (3 copies)
+3. METADATA: Track file locations
+4. SCALABILITY: 10K files/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. FILE OPERATIONS ⭐ CORE
+   - Upload file
+   - Download file
+   - Delete file
+   - List files
+
+2. CHUNKING
+   - Split large files into chunks (64 MB)
+   - Distribute chunks across servers
+
+3. REPLICATION
+   - Replicate each chunk 3 times
+   - Handle server failures
+
+4. METADATA
+   - Track file → chunks mapping
+   - Track chunk → server mapping
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 10K files/sec uploads
+   - Support PB-scale storage
+   - Horizontal scaling (add more storage nodes)
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - 3x replication per chunk
+   - Auto-recovery on node failure
+
+3. DURABILITY
+   - 99.999999999% (11 nines) durability
+   - Replicate chunks across 3+ nodes
+   - Checksums to detect corruption
+
+4. LATENCY
+   - Upload: <5s for 100MB file
+   - Download: <3s for 100MB file
+   - Metadata lookup: <10ms
+
+5. CONSISTENCY
+   - Strong consistency for metadata
+   - Eventual consistency for replication
+
+6. SECURITY
+   - Encryption at rest (AES-256)
+   - Encryption in transit (TLS)
+   - Access control per file
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Clients     │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Master Server        │
+              │   (Metadata)           │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Chunk Server 1│  │ Chunk Server 2│  │ Chunk Server 3│  │ Chunk Server 4│
+│ (Store chunks)│  │ (Store chunks)│  │ (Store chunks)│  │ (Store chunks)│
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+MASTER SERVER (Metadata):
+```python
+class MasterServer:
+    def __init__(self):
+        self.files = {}  // fileName → list of chunkIds
+        self.chunks = {}  // chunkId → list of serverIds
+        self.servers = []  // List of chunk servers
+    
+    def upload(self, fileName, fileSize):
+        // Calculate number of chunks
+        chunkSize = 64 * 1024 * 1024  // 64 MB
+        numChunks = (fileSize + chunkSize - 1) // chunkSize
+        
+        // Allocate chunks
+        chunkIds = []
+        for i in range(numChunks):
+            chunkId = generateId()
+            
+            // Select 3 servers for replication
+            servers = self.selectServers(3)
+            
+            self.chunks[chunkId] = servers
+            chunkIds.append(chunkId)
+        
+        self.files[fileName] = chunkIds
+        
+        return {
+            "chunk_size": chunkSize,
+            "chunks": [
+                {"chunk_id": chunkId, "servers": self.chunks[chunkId]}
+                for chunkId in chunkIds
+            ]
+        }
+    
+    def download(self, fileName):
+        if fileName not in self.files:
+            return None
+        
+        chunkIds = self.files[fileName]
+        
+        return {
+            "chunks": [
+                {"chunk_id": chunkId, "servers": self.chunks[chunkId]}
+                for chunkId in chunkIds
+            ]
+        }
+    
+    def selectServers(self, count):
+        // Select servers with most available space
+        servers = sorted(self.servers, key=lambda s: s.availableSpace, reverse=True)
+        return servers[:count]
+
+# Usage
+master = MasterServer()
+
+# Upload file
+uploadInfo = master.upload("large_file.mp4", 1024 * 1024 * 1024)  // 1 GB
+print(f"Upload to chunks: {uploadInfo['chunks']}")
+
+# Download file
+downloadInfo = master.download("large_file.mp4")
+print(f"Download from chunks: {downloadInfo['chunks']}")
+```
+
+CHUNK SERVER (Storage):
+```python
+class ChunkServer:
+    def __init__(self, serverId, storagePath):
+        self.serverId = serverId
+        self.storagePath = storagePath
+        self.chunks = {}  // chunkId → file path
+    
+    def writeChunk(self, chunkId, data):
+        // Write chunk to disk
+        chunkPath = f"{self.storagePath}/{chunkId}"
+        
+        with open(chunkPath, "wb") as f:
+            f.write(data)
+        
+        self.chunks[chunkId] = chunkPath
+        
+        return True
+    
+    def readChunk(self, chunkId):
+        if chunkId not in self.chunks:
+            return None
+        
+        chunkPath = self.chunks[chunkId]
+        
+        with open(chunkPath, "rb") as f:
+            return f.read()
+    
+    def deleteChunk(self, chunkId):
+        if chunkId in self.chunks:
+            os.remove(self.chunks[chunkId])
+            del self.chunks[chunkId]
+```
+
+CLIENT (Upload/Download):
+```python
+class FileStorageClient:
+    def __init__(self, masterServer):
+        self.master = masterServer
+    
+    def upload(self, fileName, filePath):
+        // Get file size
+        fileSize = os.path.getsize(filePath)
+        
+        // Get upload info from master
+        uploadInfo = self.master.upload(fileName, fileSize)
+        
+        chunkSize = uploadInfo["chunk_size"]
+        
+        // Read and upload chunks
+        with open(filePath, "rb") as f:
+            for chunkInfo in uploadInfo["chunks"]:
+                chunkId = chunkInfo["chunk_id"]
+                servers = chunkInfo["servers"]
+                
+                // Read chunk
+                data = f.read(chunkSize)
+                
+                // Upload to all replica servers
+                for server in servers:
+                    server.writeChunk(chunkId, data)
+        
+        print(f"Uploaded {fileName}")
+    
+    def download(self, fileName, outputPath):
+        // Get download info from master
+        downloadInfo = self.master.download(fileName)
+        
+        if not downloadInfo:
+            print(f"File {fileName} not found")
+            return
+        
+        // Download and concatenate chunks
+        with open(outputPath, "wb") as f:
+            for chunkInfo in downloadInfo["chunks"]:
+                chunkId = chunkInfo["chunk_id"]
+                servers = chunkInfo["servers"]
+                
+                // Try to download from first available server
+                for server in servers:
+                    try:
+                        data = server.readChunk(chunkId)
+                        if data:
+                            f.write(data)
+                            break
+                    except:
+                        continue
+        
+        print(f"Downloaded {fileName}")
+
+# Usage
+client = FileStorageClient(master)
+
+# Upload
+client.upload("large_file.mp4", "/path/to/large_file.mp4")
+
+# Download
+client.download("large_file.mp4", "/path/to/downloaded_file.mp4")
+```
+
+================================================================================
+REPLICATION & FAULT TOLERANCE
+================================================================================
+
+HEARTBEAT:
+```python
+class MasterServer:
+    def heartbeat(self, serverId):
+        // Update last heartbeat time
+        for server in self.servers:
+            if server.id == serverId:
+                server.lastHeartbeat = time.time()
+                return True
+        return False
+    
+    def checkFailedServers(self):
+        // Check for failed servers (no heartbeat in 30 seconds)
+        failedServers = []
+        
+        for server in self.servers:
+            if time.time() - server.lastHeartbeat > 30:
+                failedServers.append(server)
+        
+        // Re-replicate chunks from failed servers
+        for server in failedServers:
+            self.reReplicateChunks(server)
+    
+    def reReplicateChunks(self, failedServer):
+        // Find chunks on failed server
+        for chunkId, servers in self.chunks.items():
+            if failedServer in servers:
+                // Remove failed server
+                servers.remove(failedServer)
+                
+                // Add new replica
+                newServer = self.selectServers(1)[0]
+                servers.append(newServer)
+                
+                // Copy chunk to new server
+                data = servers[0].readChunk(chunkId)
+                newServer.writeChunk(chunkId, data)
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. UPLOAD FILE
+POST /api/files
+Content-Type: multipart/form-data
+<binary data>
+Response (201): {"file_id": "file_123", "size": 1048576}
+
+2. DOWNLOAD FILE
+GET /api/files/{file_id}
+Response (200): <binary data>
+
+3. DELETE FILE
+DELETE /api/files/{file_id}
+Response (204)
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 204 No Content, 404 Not Found, 413 Payload Too Large
+
+INTERVIEW Q&A:
+Q: How do you store large files?
+A: Split into chunks (64MB), distribute across servers, store metadata in DB
+
+Q: How do you ensure reliability?
+A: Replicate each chunk 3x across different servers
+
+Q: What API endpoints?
+A: POST /api/files, GET /api/files/{id}, DELETE /api/files/{id}
+
+COST: ~$10K/month for 10K files/sec
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

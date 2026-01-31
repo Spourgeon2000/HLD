@@ -1,0 +1,512 @@
+================================================================================
+SEARCH ENGINE - HIGH LEVEL DESIGN (Indexing + Ranking)
+================================================================================
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (9 key points)
+4-6 min   | Non-Functional Requirements (7 key points)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Database Schema & Indexing Strategy
+35-40 min | API Design
+40-50 min | Crawling, Indexing & Ranking Flows
+50-60 min | Deep Dives & Scale
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30-45 seconds)
+================================================================================
+
+1. WEB CRAWLING
+   - Crawl billions of web pages continuously
+   - Respect robots.txt, handle rate limiting per domain
+   - Detect and handle duplicate content
+
+2. INDEXING
+   - Extract text, links, metadata from HTML
+   - Build inverted index (word → list of documents)
+   - Support real-time index updates
+
+3. SEARCH QUERY PROCESSING
+   - Accept user queries (keywords, phrases)
+   - Parse and tokenize queries
+   - Return top N relevant results (default 10)
+
+4. RANKING
+   - Rank results by relevance (TF-IDF, PageRank, user signals)
+   - Personalize results based on user history/location
+   - Handle typos and spelling corrections
+
+5. AUTOCOMPLETE & SUGGESTIONS
+   - Suggest queries as user types
+   - Show trending searches
+
+6. SEARCH FILTERS
+   - Filter by date, domain, file type, language
+   - Support advanced operators (site:, filetype:, etc.)
+
+7. CACHING
+   - Cache popular queries and results
+   - Serve cached results for <50ms latency
+
+8. ANALYTICS
+   - Track search queries, click-through rates
+   - A/B testing for ranking algorithms
+
+9. FRESHNESS
+   - Prioritize recent content for time-sensitive queries
+   - Re-crawl popular pages frequently
+
+
+================================================================================
+📚 DETAILED VERSION (For preparation & deep-dive questions)
+================================================================================
+
+1. WEB CRAWLING
+   - System crawls billions of web pages across the internet
+   - Crawler respects robots.txt and crawl-delay directives
+   - Crawler handles rate limiting (max requests per domain per second)
+   - Crawler detects duplicate content using content hashing
+   - Crawler handles different content types (HTML, PDF, images)
+   - Crawler follows links to discover new pages (BFS/DFS)
+   - Crawler prioritizes important pages (high PageRank, frequently updated)
+   - Crawler handles dynamic content (JavaScript-rendered pages)
+   - Crawler detects and avoids crawler traps (infinite loops)
+
+2. INDEXING
+   - System extracts text content from HTML (remove tags, scripts, styles)
+   - System tokenizes text into words (handle punctuation, case)
+   - System builds inverted index: word → list of (docId, position, frequency)
+   - System stores document metadata (title, URL, description, timestamp)
+   - System supports incremental indexing (add/update/delete documents)
+   - System handles multi-language content (language detection, stemming)
+   - System indexes anchor text from incoming links
+   - System compresses index to reduce storage (delta encoding, variable byte encoding)
+
+3. SEARCH QUERY PROCESSING
+   - System accepts user search queries via web/mobile interface
+   - System tokenizes and normalizes query (lowercase, remove stop words)
+   - System expands query (synonyms, stemming: "running" → "run")
+   - System handles phrase queries ("machine learning" as exact phrase)
+   - System handles boolean operators (AND, OR, NOT)
+   - System returns top 10 results by default (paginated)
+   - System highlights query terms in result snippets
+
+4. RANKING ALGORITHM
+   - System ranks results using multiple signals:
+     * TF-IDF (Term Frequency-Inverse Document Frequency)
+     * PageRank (link-based authority score)
+     * User engagement (click-through rate, dwell time)
+     * Freshness (recent content ranked higher for news queries)
+     * Domain authority (trusted domains ranked higher)
+   - System personalizes results based on user location, search history
+   - System handles typos using edit distance (Levenshtein)
+   - System provides "Did you mean?" suggestions
+   - System uses machine learning models for ranking (LambdaMART, BERT)
+
+5. AUTOCOMPLETE & QUERY SUGGESTIONS
+   - System suggests queries as user types (after 2-3 characters)
+   - System ranks suggestions by popularity and user history
+   - System shows trending searches in real-time
+   - System caches popular autocomplete results
+
+6. SEARCH FILTERS & ADVANCED OPERATORS
+   - Users can filter results by date range (last hour, day, week, month, year)
+   - Users can filter by domain (site:example.com)
+   - Users can filter by file type (filetype:pdf)
+   - Users can filter by language
+   - Users can use advanced operators (intitle:, inurl:, related:)
+
+7. CACHING STRATEGY
+   - System caches popular queries (80/20 rule: 20% queries account for 80% traffic)
+   - System uses multi-level caching (CDN, application cache, database cache)
+   - System invalidates cache when index updates
+   - System serves cached results in <50ms
+
+8. ANALYTICS & MONITORING
+   - System tracks all search queries and results
+   - System measures click-through rate (CTR) per result
+   - System measures dwell time (how long user stays on result page)
+   - System uses A/B testing to evaluate ranking algorithm changes
+   - System detects spam and low-quality content
+
+9. FRESHNESS & RECRAWLING
+   - System prioritizes recent content for time-sensitive queries (news, events)
+   - System re-crawls popular pages daily, less popular pages weekly/monthly
+   - System detects page changes using content hash comparison
+   - System supports real-time indexing for critical content (breaking news)
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 20-30 seconds)
+================================================================================
+
+1. AVAILABILITY: 99.99% uptime (four nines)
+2. LATENCY: Query response <200ms (p99), Autocomplete <50ms
+3. THROUGHPUT: 100,000 queries per second (QPS)
+4. SCALABILITY: Index 100 billion web pages, handle 10 billion queries/day
+5. CONSISTENCY: Eventually consistent index (acceptable lag: <1 hour)
+6. DURABILITY: 99.999% data durability for index and crawled data
+7. SECURITY: DDoS protection, prevent index poisoning
+
+
+================================================================================
+📚 DETAILED VERSION
+================================================================================
+
+1. AVAILABILITY
+   - System uptime: 99.99% (max 52 minutes downtime per year)
+   - Multi-region deployment for disaster recovery
+   - No single point of failure
+
+2. LATENCY
+   - Query response: <200ms at p99, <100ms at p50
+   - Autocomplete: <50ms at p99
+   - Index update latency: <1 hour for new pages
+
+3. THROUGHPUT
+   - Support 100,000 queries per second (QPS) at normal load
+   - Support 300,000 QPS at peak load
+   - Crawl 10 million pages per day
+
+4. SCALABILITY
+   - Index 100 billion web pages
+   - Handle 10 billion queries per day
+   - Horizontal scaling for all components
+
+5. CONSISTENCY
+   - Index updates: Eventually consistent (acceptable lag: <1 hour)
+   - Search results: Eventual consistency acceptable
+
+6. DURABILITY
+   - Index data durability: 99.999% (five nines)
+   - Crawled data retention: 90 days
+   - Index snapshots: Daily backups
+
+7. SECURITY
+   - DDoS protection using WAF
+   - Prevent index poisoning (spam, malicious content)
+   - Rate limiting per user/IP
+
+
+================================================================================
+SERVICE ARCHITECTURE
+================================================================================
+
+📌 ARCHITECTURE DIAGRAM
+================================================================================
+
+                                    ┌─────────────────┐
+                                    │   Web/Mobile    │
+                                    │     Client      │
+                                    └────────┬────────┘
+                                             │
+                                             ▼
+                            ┌────────────────────────────────┐
+                            │      Load Balancer (ALB)       │
+                            └────────────────┬───────────────┘
+                                             │
+                    ┌────────────────────────┼────────────────────────┐
+                    │                        │                        │
+                    ▼                        ▼                        ▼
+          ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+          │  Query Service  │    │  Autocomplete   │    │  Analytics      │
+          │                 │    │    Service      │    │   Service       │
+          └────────┬────────┘    └────────┬────────┘    └────────┬────────┘
+                   │                      │                       │
+                   │                      │                       │
+                   ▼                      ▼                       ▼
+          ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+          │  Redis Cache    │    │   Trie Store    │    │   BigQuery      │
+          │ (Query Results) │    │    (Redis)      │    │  (Analytics)    │
+          └────────┬────────┘    └─────────────────┘    └─────────────────┘
+                   │
+                   ▼
+          ┌─────────────────┐
+          │ Elasticsearch   │
+          │ (Inverted Index)│
+          └────────┬────────┘
+                   │
+                   ▼
+          ┌─────────────────┐
+          │  Ranker Service │
+          │  (PageRank ML)  │
+          └────────┬────────┘
+                   │
+                   ▼
+          ┌─────────────────┐
+          │  PageRank DB    │
+          │  (PostgreSQL)   │
+          └─────────────────┘
+
+
+          ┌──────────────────────────────────────────┐
+          │  Crawling & Indexing Pipeline (Batch)    │
+          ├──────────────────────────────────────────┤
+          │                                          │
+          │  Crawler Service → CrawlDB (Cassandra)  │
+          │         ↓                                │
+          │    S3 (Raw HTML)                         │
+          │         ↓                                │
+          │    Kafka (pages_crawled)                 │
+          │         ↓                                │
+          │  Indexer Service                         │
+          │         ↓                                │
+          │  Elasticsearch (Index)                   │
+          │         ↓                                │
+          │  Kafka (pages_indexed)                   │
+          └──────────────────────────────────────────┘
+
+
+📌 INTERVIEW VERSION (Say this in 30-40 seconds)
+================================================================================
+
+CORE SERVICES (6 microservices):
+
+1. CRAWLER SERVICE
+   - Crawls web pages, respects robots.txt
+   - Stores raw HTML in S3, metadata in CrawlDB
+
+2. INDEXER SERVICE
+   - Processes crawled pages, builds inverted index
+   - Stores index in distributed storage (Elasticsearch)
+
+3. QUERY SERVICE
+   - Handles search queries, ranks results
+   - Caches popular queries in Redis
+
+4. RANKER SERVICE
+   - Computes PageRank scores
+   - Applies ML models for ranking
+
+5. AUTOCOMPLETE SERVICE
+   - Provides query suggestions
+   - Uses Trie data structure
+
+6. ANALYTICS SERVICE
+   - Tracks queries, CTR, user behavior
+   - Stores in data warehouse (BigQuery)
+
+STORAGE:
+- CrawlDB (Cassandra) - URL metadata, crawl status
+- Index Store (Elasticsearch) - inverted index
+- PageRank DB (PostgreSQL) - PageRank scores
+- Cache (Redis) - query results, autocomplete
+- S3 - raw HTML, index snapshots
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+1. CRAWLDB (Cassandra)
+   Table: urls
+   - url_hash (PK) - hash of URL
+   - url (TEXT)
+   - domain (TEXT)
+   - last_crawled_at (TIMESTAMP)
+   - next_crawl_at (TIMESTAMP)
+   - crawl_status (ENUM: PENDING, IN_PROGRESS, COMPLETED, FAILED)
+   - content_hash (TEXT) - for duplicate detection
+   - http_status (INT)
+   - page_rank (FLOAT)
+
+2. INDEX STORE (Elasticsearch)
+   Index: web_pages
+   - doc_id (UUID)
+   - url (TEXT)
+   - title (TEXT, analyzed)
+   - content (TEXT, analyzed)
+   - description (TEXT)
+   - keywords (TEXT[])
+   - language (TEXT)
+   - indexed_at (TIMESTAMP)
+   - page_rank (FLOAT)
+
+3. PAGERANK DB (PostgreSQL)
+   Table: page_ranks
+   - url_hash (PK)
+   - page_rank (FLOAT)
+   - inbound_links (INT)
+   - outbound_links (INT)
+   - updated_at (TIMESTAMP)
+
+
+================================================================================
+API DESIGN
+================================================================================
+
+1. SEARCH API
+   Endpoint: GET /api/v1/search
+   Query Parameters:
+   - q: search query (required)
+   - page: page number (default: 1)
+   - limit: results per page (default: 10, max: 100)
+   - filters: date, domain, filetype, language
+
+   Response:
+   {
+     "query": "machine learning",
+     "total_results": 1500000,
+     "results": [
+       {
+         "url": "https://example.com/ml",
+         "title": "Introduction to Machine Learning",
+         "snippet": "Machine learning is a subset of AI...",
+         "page_rank": 0.85
+       }
+     ],
+     "pagination": {"page": 1, "total_pages": 150000}
+   }
+
+2. AUTOCOMPLETE API
+   Endpoint: GET /api/v1/autocomplete
+   Query Parameters:
+   - q: partial query (required)
+   - limit: suggestions count (default: 10)
+
+   Response:
+   {
+     "suggestions": [
+       "machine learning tutorial",
+       "machine learning algorithms",
+       "machine learning python"
+     ]
+   }
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+FLOW 1: WEB CRAWLING
+1. Crawler Service fetches URLs from CrawlDB (status: PENDING)
+2. Crawler fetches robots.txt, checks if URL is allowed
+3. Crawler downloads HTML content
+4. Crawler stores raw HTML in S3
+5. Crawler updates CrawlDB (status: COMPLETED, content_hash)
+6. Crawler publishes event to Kafka (topic: pages_crawled)
+
+FLOW 2: INDEXING
+1. Indexer Service consumes from Kafka (topic: pages_crawled)
+2. Indexer fetches HTML from S3
+3. Indexer extracts text, tokenizes, removes stop words
+4. Indexer builds inverted index entries
+5. Indexer stores in Elasticsearch
+6. Indexer publishes event to Kafka (topic: pages_indexed)
+
+FLOW 3: SEARCH QUERY
+1. User submits query → Query Service
+2. Query Service checks Redis cache
+3. If cache miss:
+   - Query Service queries Elasticsearch
+   - Ranker Service applies ranking algorithm
+   - Query Service caches results in Redis (TTL: 5 min)
+4. Query Service returns top 10 results
+
+FLOW 4: PAGERANK COMPUTATION
+1. Ranker Service runs batch job (daily)
+2. Ranker Service builds link graph from CrawlDB
+3. Ranker Service computes PageRank using iterative algorithm
+4. Ranker Service stores scores in PageRank DB
+5. Ranker Service updates Elasticsearch with new scores
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+Assumptions:
+- 100 billion web pages indexed
+- Average page size: 100 KB
+- 10 billion queries per day
+- 100,000 QPS at peak
+
+Storage:
+- Raw HTML: 100B pages × 100 KB = 10 PB
+- Inverted Index: ~30% of raw data = 3 PB
+- Total: ~13 PB
+
+Bandwidth:
+- Crawling: 10M pages/day × 100 KB = 1 TB/day
+- Query traffic: 100K QPS × 10 KB response = 1 GB/sec
+
+Compute:
+- Query Service: 1000 instances (100 QPS each)
+- Crawler Service: 500 instances
+- Indexer Service: 200 instances
+
+
+================================================================================
+DEEP DIVE TOPICS
+================================================================================
+
+1. HOW TO HANDLE DUPLICATE CONTENT?
+   - Compute content hash (SHA-256) after removing boilerplate
+   - Store hash in CrawlDB
+   - Skip indexing if hash already exists
+
+2. HOW TO DETECT SPAM?
+   - Use ML models to detect spam patterns
+   - Check domain reputation
+   - Analyze link patterns (link farms)
+
+3. HOW TO HANDLE TYPOS?
+   - Use edit distance (Levenshtein) to find similar words
+   - Maintain dictionary of common misspellings
+   - Show "Did you mean?" suggestions
+
+4. HOW TO SCALE INDEXING?
+   - Partition index by term (term sharding)
+   - Use MapReduce for parallel indexing
+   - Incremental indexing for updates
+
+5. HOW TO IMPROVE RANKING?
+   - Use machine learning (LambdaMART, BERT)
+   - Incorporate user signals (CTR, dwell time)
+   - Personalize based on user history
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEARCH
+GET /api/search?q=system+design&limit=10&offset=0
+Response (200): {"results": [{"url": "...", "title": "...", "snippet": "..."}], "total": 1500}
+
+2. INDEX DOCUMENT
+POST /api/index
+{"url": "https://example.com", "title": "System Design", "content": "..."}
+Response (201): {"document_id": "doc_123"}
+
+3. AUTOCOMPLETE
+GET /api/autocomplete?q=syst
+Response (200): {"suggestions": ["system design", "system architecture", "systems thinking"]}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request
+
+INTERVIEW Q&A:
+Q: How do you rank search results?
+A: TF-IDF, PageRank, BM25, or ML models (LambdaMART, BERT)
+
+Q: How do you handle typos?
+A: Edit distance (Levenshtein), fuzzy matching, spell correction
+
+Q: What data structure for inverted index?
+A: HashMap<term, List<document_id, position>>
+
+Q: What API endpoints?
+A: GET /api/search, POST /api/index, GET /api/autocomplete
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+
+

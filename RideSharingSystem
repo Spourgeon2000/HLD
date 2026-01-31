@@ -1,0 +1,1181 @@
+================================================================================
+RIDE-SHARING SYSTEM (UBER) - HIGH LEVEL DESIGN
+================================================================================
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (10 key points)
+4-6 min   | Non-Functional Requirements (7 key points)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Database Schema
+35-40 min | API Design
+40-50 min | Matching Algorithm & Data Flows
+50-60 min | Deep Dives & Scale
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30-45 seconds)
+================================================================================
+
+1. RIDER FEATURES
+   - Request ride (pickup location, destination)
+   - See nearby drivers on map (real-time)
+   - Get fare estimate before booking
+   - Track driver location in real-time
+   - Rate driver after ride
+
+2. DRIVER FEATURES
+   - Go online/offline
+   - Receive ride requests
+   - Accept/reject ride requests
+   - Navigate to pickup and destination
+   - Mark ride as complete
+
+3. MATCHING ALGORITHM ⭐ CORE
+   - Match riders with nearest available drivers
+   - Consider driver rating, acceptance rate
+   - Optimize for minimal ETA (Estimated Time of Arrival)
+
+4. PRICING
+   - Dynamic pricing (surge pricing during high demand)
+   - Calculate fare based on distance, time, demand
+
+5. PAYMENTS
+   - Support multiple payment methods (card, wallet, cash)
+   - Auto-charge after ride completion
+   - Driver payouts
+
+6. NOTIFICATIONS
+   - Push notifications for ride status updates
+   - SMS notifications for ride details
+
+7. RIDE HISTORY
+   - View past rides
+   - Download receipts
+
+8. SAFETY
+   - Emergency SOS button
+   - Share ride details with contacts
+   - Driver background checks
+
+9. RATINGS & REVIEWS
+   - Riders rate drivers (1-5 stars)
+   - Drivers rate riders
+
+10. ANALYTICS
+    - Track ride metrics (completion rate, cancellation rate)
+    - Driver earnings, rider spending
+
+
+================================================================================
+📚 DETAILED VERSION
+================================================================================
+
+1. RIDER FEATURES
+   - Riders can request a ride by entering pickup and destination
+   - Riders can see nearby drivers on map in real-time (within 5km radius)
+   - Riders can get fare estimate before confirming booking
+   - Riders can choose ride type (economy, premium, shared)
+   - Riders can track driver location in real-time during ride
+   - Riders can contact driver via in-app call/chat
+   - Riders can cancel ride (with cancellation fee if driver already en route)
+   - Riders can rate driver (1-5 stars) and leave feedback
+   - Riders can add favorite locations (home, work)
+   - Riders can schedule rides in advance
+
+2. DRIVER FEATURES
+   - Drivers can go online/offline (toggle availability)
+   - Drivers receive ride requests with pickup location and fare
+   - Drivers can accept or reject ride requests (within 15 seconds)
+   - Drivers can navigate to pickup location using in-app navigation
+   - Drivers can start ride when rider is picked up
+   - Drivers can navigate to destination
+   - Drivers can mark ride as complete
+   - Drivers can view earnings (daily, weekly, monthly)
+   - Drivers can rate riders (1-5 stars)
+   - Drivers can see heatmap of high-demand areas
+
+3. MATCHING ALGORITHM
+   - System matches riders with nearest available drivers
+   - System considers:
+     * Distance to pickup location (minimize ETA)
+     * Driver rating (prefer higher-rated drivers)
+     * Driver acceptance rate (prefer reliable drivers)
+     * Driver direction (prefer drivers heading towards pickup)
+   - System sends ride request to top 3 drivers simultaneously
+   - First driver to accept gets the ride
+   - If no driver accepts within 30 seconds, expand search radius
+
+4. PRICING & SURGE
+   - Base fare + per km rate + per minute rate
+   - Dynamic pricing (surge) during high demand:
+     * Surge multiplier (1.5x, 2x, 3x) based on demand/supply ratio
+     * Calculated per geographic zone (grid-based)
+     * Updated every 5 minutes
+   - Fare estimate shown before booking
+   - Final fare calculated after ride completion
+
+5. PAYMENTS
+   - Support credit/debit cards, wallets (PayPal, Apple Pay), cash
+   - Auto-charge rider after ride completion
+   - Store payment methods securely (tokenization)
+   - Driver payouts weekly (direct deposit)
+   - Handle refunds for cancelled rides
+
+6. NOTIFICATIONS
+   - Push notifications for:
+     * Driver assigned
+     * Driver arriving (2 min ETA)
+     * Ride started
+     * Ride completed
+     * Payment receipt
+   - SMS notifications for ride details (driver name, car, license plate)
+
+7. RIDE HISTORY
+   - Riders can view all past rides
+   - Riders can download receipts (PDF)
+   - Riders can re-book previous destinations
+
+8. SAFETY FEATURES
+   - Emergency SOS button (alerts authorities and emergency contacts)
+   - Share ride details with contacts (live tracking link)
+   - Driver background checks and vehicle inspections
+   - In-app safety tips
+   - 24/7 support hotline
+
+9. RATINGS & REVIEWS
+   - Riders rate drivers after each ride (1-5 stars)
+   - Drivers rate riders after each ride
+   - Low-rated drivers may be deactivated
+   - Ratings visible to both parties
+
+10. ANALYTICS & REPORTING
+    - Track ride metrics: completion rate, cancellation rate, average rating
+    - Driver metrics: earnings, acceptance rate, online hours
+    - Rider metrics: total rides, spending, favorite routes
+    - Heatmaps for demand patterns
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 20-30 seconds)
+================================================================================
+
+1. AVAILABILITY: 99.99% uptime
+2. LATENCY: Location updates <1s, Matching <5s, Map load <2s
+3. THROUGHPUT: 10 million rides/day, 1 million concurrent users
+4. SCALABILITY: Support 100 million users, 10 million drivers
+5. CONSISTENCY: Eventually consistent for location, Strong for payments
+6. DURABILITY: 99.999% for ride and payment data
+7. SECURITY: Encrypted location data, PCI-DSS for payments
+
+
+================================================================================
+SERVICE ARCHITECTURE
+================================================================================
+
+📌 ARCHITECTURE DIAGRAM
+================================================================================
+
+                    ┌──────────────┐              ┌──────────────┐
+                    │ Rider App    │              │ Driver App   │
+                    └──────┬───────┘              └──────┬───────┘
+                           │                             │
+                           └──────────┬──────────────────┘
+                                      ▼
+                         ┌────────────────────────┐
+                         │   API Gateway + LB     │
+                         └────────────┬───────────┘
+                                      │
+        ┌─────────────────────────────┼─────────────────────────────┐
+        │                             │                             │
+        ▼                             ▼                             ▼
+┌───────────────┐           ┌───────────────┐           ┌───────────────┐
+│ Location      │           │  Matching     │           │  Ride         │
+│ Service       │           │  Service      │           │  Service      │
+└───────┬───────┘           └───────┬───────┘           └───────┬───────┘
+        │                           │                           │
+        ▼                           ▼                           ▼
+┌───────────────┐           ┌───────────────┐           ┌───────────────┐
+│ Redis Geo     │           │ Redis Geo     │           │  RideDB       │
+│ (Driver Loc)  │           │ (Matching)    │           │ (PostgreSQL)  │
+└───────┬───────┘           └───────────────┘           └───────┬───────┘
+        │                                                        │
+        ▼                                                        ▼
+┌───────────────┐                                       ┌───────────────┐
+│ Kafka         │                                       │  Payment      │
+│ (location_    │                                       │  Service      │
+│  updates)     │                                       └───────┬───────┘
+└───────────────┘                                               │
+                                                                ▼
+        ┌───────────────────────────────────────┐      ┌───────────────┐
+        │  Supporting Services                  │      │  Stripe/      │
+        ├───────────────────────────────────────┤      │  Razorpay     │
+        │  • Pricing Service (Surge)            │      └───────────────┘
+        │  • Notification Service (FCM/SNS)     │
+        │  • Analytics Service (BigQuery)       │
+        │  • Map Service (Google Maps API)      │
+        │  • User Service (UserDB - PostgreSQL) │
+        └───────────────────────────────────────┘
+
+
+CORE SERVICES:
+
+1. LOCATION SERVICE
+   - Tracks driver locations in real-time
+   - Receives location updates every 5 seconds from driver app
+   - Stores in Redis Geo (geospatial data structure)
+   - Publishes to Kafka for analytics
+   - APIs:
+     * POST /location/update (driver sends location)
+     * GET /location/nearby-drivers (rider queries nearby drivers)
+
+2. MATCHING SERVICE ⭐ CORE
+   - Matches riders with drivers
+   - Queries Redis Geo for nearby drivers (within 5km)
+   - Ranks drivers by distance, rating, acceptance rate
+   - Sends ride request to top 3 drivers via WebSocket
+   - First to accept wins
+   - APIs:
+     * POST /match/request-ride
+     * POST /match/accept-ride
+     * POST /match/reject-ride
+
+3. RIDE SERVICE
+   - Manages ride lifecycle (REQUESTED → MATCHED → STARTED → COMPLETED)
+   - Stores ride details in RideDB
+   - Tracks ride status
+   - APIs:
+     * POST /ride/request
+     * PUT /ride/{rideId}/start
+     * PUT /ride/{rideId}/complete
+     * GET /ride/{rideId}/status
+
+4. PRICING SERVICE
+   - Calculates fare estimates
+   - Implements surge pricing algorithm
+   - Updates surge multipliers every 5 minutes per zone
+   - APIs:
+     * GET /pricing/estimate
+     * GET /pricing/surge-zones
+
+5. PAYMENT SERVICE
+   - Handles payments after ride completion
+   - Integrates with payment gateways (Stripe, Razorpay)
+   - Stores payment records
+   - Processes driver payouts
+   - APIs:
+     * POST /payment/charge
+     * POST /payment/refund
+     * GET /payment/history
+
+6. NOTIFICATION SERVICE
+   - Sends push notifications (FCM for Android, APNS for iOS)
+   - Sends SMS notifications
+   - Consumes events from Kafka
+   - APIs:
+     * POST /notification/send
+
+7. USER SERVICE
+   - Manages user profiles (riders and drivers)
+   - Handles authentication
+   - Stores user data in UserDB
+   - APIs:
+     * POST /user/register
+     * POST /user/login
+     * GET /user/{userId}/profile
+
+8. ANALYTICS SERVICE
+   - Tracks ride metrics
+   - Generates reports
+   - Stores in data warehouse (BigQuery)
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+1. RIDEDB (PostgreSQL)
+   Table: rides
+   - ride_id (UUID, PK)
+   - rider_id (UUID, FK)
+   - driver_id (UUID, FK)
+   - pickup_lat (FLOAT)
+   - pickup_lng (FLOAT)
+   - destination_lat (FLOAT)
+   - destination_lng (FLOAT)
+   - status (ENUM: REQUESTED, MATCHED, STARTED, COMPLETED, CANCELLED)
+   - fare (DECIMAL)
+   - surge_multiplier (FLOAT)
+   - distance_km (FLOAT)
+   - duration_min (INT)
+   - requested_at (TIMESTAMP)
+   - started_at (TIMESTAMP)
+   - completed_at (TIMESTAMP)
+   - rider_rating (INT) - 1-5
+   - driver_rating (INT) - 1-5
+
+   Indexes:
+   - (rider_id, requested_at DESC)
+   - (driver_id, requested_at DESC)
+   - (status, requested_at)
+
+2. USERDB (PostgreSQL)
+   Table: users
+   - user_id (UUID, PK)
+   - user_type (ENUM: RIDER, DRIVER)
+   - name (VARCHAR)
+   - email (VARCHAR, UNIQUE)
+   - phone (VARCHAR, UNIQUE)
+   - rating (FLOAT)
+   - total_rides (INT)
+   - created_at (TIMESTAMP)
+
+   Table: drivers
+   - driver_id (UUID, PK, FK → users.user_id)
+   - vehicle_type (VARCHAR)
+   - license_plate (VARCHAR)
+   - is_online (BOOLEAN)
+   - acceptance_rate (FLOAT)
+   - total_earnings (DECIMAL)
+
+3. REDIS GEO (for driver locations)
+   Key: drivers:online
+   Value: GEOADD drivers:online {lng} {lat} {driver_id}
+   Commands:
+   - GEOADD drivers:online 77.5946 12.9716 driver_123
+   - GEORADIUS drivers:online 77.5946 12.9716 5 km WITHDIST
+
+
+================================================================================
+API DESIGN
+================================================================================
+
+1. REQUEST RIDE
+   POST /api/v1/ride/request
+   Request:
+   {
+     "rider_id": "uuid",
+     "pickup": {"lat": 12.9716, "lng": 77.5946},
+     "destination": {"lat": 12.9352, "lng": 77.6245},
+     "ride_type": "economy"
+   }
+   Response:
+   {
+     "ride_id": "uuid",
+     "fare_estimate": 150.00,
+     "eta_minutes": 5,
+     "status": "REQUESTED"
+   }
+
+2. GET NEARBY DRIVERS
+   GET /api/v1/location/nearby-drivers?lat=12.9716&lng=77.5946&radius=5
+   Response:
+   {
+     "drivers": [
+       {"driver_id": "uuid", "distance_km": 0.5, "eta_min": 2, "rating": 4.8},
+       {"driver_id": "uuid", "distance_km": 1.2, "eta_min": 4, "rating": 4.6}
+     ]
+   }
+
+3. ACCEPT RIDE (Driver)
+   POST /api/v1/match/accept-ride
+   Request: {"ride_id": "uuid", "driver_id": "uuid"}
+   Response: {"status": "MATCHED", "rider_details": {...}}
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+📌 RIDE REQUEST FLOW DIAGRAM
+================================================================================
+
+Rider → Ride Service → Create ride (status: REQUESTED)
+                            ↓
+                    Matching Service
+                            ↓
+                    Query Redis Geo (nearby drivers)
+                            ↓
+                    Rank drivers (distance, rating)
+                            ↓
+                    Send request to top 3 drivers (WebSocket)
+                            ↓
+                    Driver accepts → Update ride (status: MATCHED)
+                            ↓
+                    Notify rider (driver assigned)
+                            ↓
+                    Driver navigates to pickup
+                            ↓
+                    Driver starts ride (status: STARTED)
+                            ↓
+                    Track location in real-time
+                            ↓
+                    Driver completes ride (status: COMPLETED)
+                            ↓
+                    Payment Service charges rider
+                            ↓
+                    Notification Service sends receipt
+
+
+📌 LOCATION UPDATE FLOW
+================================================================================
+
+Driver App → Location Service (every 5 sec)
+                    ↓
+            Update Redis Geo (GEOADD)
+                    ↓
+            Publish to Kafka (location_updates)
+                    ↓
+            Analytics Service (track patterns)
+
+
+📌 SURGE PRICING FLOW
+================================================================================
+
+Pricing Service (runs every 5 min)
+        ↓
+Calculate demand/supply ratio per zone
+        ↓
+If demand > supply: Apply surge multiplier
+        ↓
+Store surge zones in Redis
+        ↓
+Ride Service fetches surge multiplier when calculating fare
+
+
+================================================================================
+GEOSPATIAL INDEXING FOR DRIVER MATCHING ⭐ INTERVIEW FAVORITE
+================================================================================
+
+PROBLEM: Find drivers within 5 km of rider's pickup location in <100ms
+
+GEOSPATIAL OPTIONS:
+
+OPTION 1: Redis Geo ⭐ RECOMMENDED FOR UBER
+```
+// Redis Geo uses Geohash internally + sorted set
+
+// Driver updates location every 5 seconds
+function updateDriverLocation(driverId, lat, lon):
+    redis.GEOADD("drivers:online", lon, lat, driverId)
+    redis.EXPIRE("drivers:online", 300)  // 5 min TTL
+
+    // Also store in hash for metadata
+    redis.HSET(f"driver:{driverId}", {
+        "lat": lat,
+        "lon": lon,
+        "status": "available",
+        "rating": 4.8,
+        "updated_at": timestamp()
+    })
+
+// Find nearby drivers
+function findNearbyDrivers(pickupLat, pickupLon, radius=5):
+    // GEORADIUS returns drivers within radius, sorted by distance
+    drivers = redis.GEORADIUS(
+        "drivers:online",
+        pickupLon, pickupLat,
+        radius, "km",
+        WITHDIST,  // Include distance
+        WITHCOORD,  // Include coordinates
+        ASC,  // Sort by distance (nearest first)
+        COUNT 20  // Limit to 20 drivers
+    )
+
+    // Filter by availability
+    available = []
+    for driver in drivers:
+        metadata = redis.HGET(f"driver:{driver.id}", "status", "rating")
+        if metadata["status"] == "available":
+            available.append({
+                "driver_id": driver.id,
+                "distance": driver.distance,
+                "rating": metadata["rating"]
+            })
+
+    return available[:10]  // Top 10 drivers
+```
+
+TRADE-OFFS:
+✅ Ultra-fast: <1ms query time
+✅ In-memory: Low latency
+✅ Built-in: No external library needed
+✅ Sorted by distance: No need to sort manually
+✅ TTL support: Auto-remove offline drivers
+❌ In-memory only: Not durable (need to rebuild on restart)
+❌ Single-threaded: Redis bottleneck at extreme scale
+
+OPTION 2: Geohash + Sharding (for extreme scale)
+```
+// Shard drivers by city/region
+function updateDriverLocation(driverId, lat, lon, city):
+    geohash = geohash.encode(lat, lon, precision=6)
+
+    // Shard by city
+    redis_shard = getShardByCity(city)
+    redis_shard.GEOADD(f"drivers:{city}", lon, lat, driverId)
+
+function findNearbyDrivers(pickupLat, pickupLon, city, radius=5):
+    redis_shard = getShardByCity(city)
+    return redis_shard.GEORADIUS(f"drivers:{city}", pickupLon, pickupLat, radius, "km")
+
+// Sharding strategy
+function getShardByCity(city):
+    shard_map = {
+        "san_francisco": redis_shard_1,
+        "new_york": redis_shard_2,
+        "london": redis_shard_3,
+        // ...
+    }
+    return shard_map[city]
+```
+
+TRADE-OFFS:
+✅ Scalable: Distribute load across shards
+✅ Fast: Same as Redis Geo
+❌ Complex: Need to manage shards
+❌ Cross-city rides: Need to query multiple shards
+
+OPTION 3: S2 Geometry (Google) - Used by Uber
+```
+from s2geometry import S2CellId, S2LatLng
+
+// Uber uses S2 cells for geospatial indexing
+// S2 divides Earth into hierarchical cells
+
+function updateDriverLocation(driverId, lat, lon):
+    // Convert to S2 cell (level 16 = ~150m)
+    latlng = S2LatLng.FromDegrees(lat, lon)
+    cell = S2CellId(latlng).parent(16)
+
+    // Store in Redis sorted set (by cell ID)
+    redis.ZADD("drivers:s2", cell.id(), driverId)
+
+    // Store metadata
+    redis.HSET(f"driver:{driverId}", {
+        "lat": lat,
+        "lon": lon,
+        "s2_cell": cell.id(),
+        "status": "available"
+    })
+
+function findNearbyDrivers(pickupLat, pickupLon, radius=5):
+    // Get S2 cells covering the radius
+    latlng = S2LatLng.FromDegrees(pickupLat, pickupLon)
+    coverer = S2RegionCoverer()
+    coverer.set_max_cells(8)
+    cap = S2Cap.FromAxisAngle(latlng.ToPoint(), radius / EARTH_RADIUS)
+    covering = coverer.GetCovering(cap)
+
+    // Query drivers in these cells
+    drivers = []
+    for cell in covering:
+        cell_drivers = redis.ZRANGEBYSCORE("drivers:s2", cell.range_min(), cell.range_max())
+        drivers.extend(cell_drivers)
+
+    // Filter by exact distance
+    nearby = []
+    for driver_id in drivers:
+        driver = redis.HGETALL(f"driver:{driver_id}")
+        distance = haversine(pickupLat, pickupLon, driver["lat"], driver["lon"])
+        if distance <= radius and driver["status"] == "available":
+            nearby.append({"driver_id": driver_id, "distance": distance})
+
+    return sorted(nearby, key=lambda x: x["distance"])[:10]
+```
+
+TRADE-OFFS:
+✅ Most accurate: Handles poles, dateline
+✅ Hierarchical: Can query at different zoom levels
+✅ Used by Uber: Battle-tested
+❌ More complex: Requires S2 library
+❌ Slower than Redis Geo: Need to query multiple cells
+
+OPTION 4: ElasticSearch ❌ NOT RECOMMENDED FOR UBER
+```
+// ElasticSearch CAN do geospatial, but it's NOT suitable for Uber
+
+function findNearbyDrivers(pickupLat, pickupLon, radius=5):
+    query = {
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "geo_distance": {
+                            "distance": f"{radius}km",
+                            "location": {"lat": pickupLat, "lon": pickupLon}
+                        }
+                    },
+                    {
+                        "term": {"status": "available"}
+                    }
+                ]
+            }
+        },
+        "sort": [
+            {
+                "_geo_distance": {
+                    "location": {"lat": pickupLat, "lon": pickupLon},
+                    "order": "asc"
+                }
+            }
+        ],
+        "size": 10
+    }
+
+    results = elasticsearch.search(index="drivers", body=query)
+    return results["hits"]["hits"]
+```
+
+ELASTICSEARCH INTERNALS (Yes, it uses Geohash too!):
+```
+// ElasticSearch uses Geohash + BKD Tree internally
+
+WHEN YOU INDEX A DRIVER:
+{
+  "driver_id": "driver_123",
+  "location": {"lat": 37.7749, "lon": -122.4194},
+  "status": "available"
+}
+
+ELASTICSEARCH DOES:
+1. Encode to Geohash: "9q8yy9q8yy9q"
+2. Store in BKD Tree (Block KD-Tree)
+3. Index in Lucene segment
+
+WHEN YOU QUERY:
+geo_distance: 5km from (37.7749, -122.4194)
+
+ELASTICSEARCH DOES:
+1. Calculate geohash cells covering 5km
+2. Query BKD Tree for candidates
+3. Filter by exact distance (Haversine)
+4. Return results (~50-100ms)
+
+WHY SLOWER THAN REDIS GEO?
+- ElasticSearch: Disk-based (BKD Tree on disk) + Lucene overhead
+- Redis Geo: In-memory (sorted set) + no overhead
+- ElasticSearch: ~50-100ms
+- Redis Geo: <1ms (50-100x faster!)
+```
+
+INTERVIEWER: "But ElasticSearch also uses Geohash, why not use it?"
+
+YOU SHOULD SAY:
+"Great observation! Yes, ElasticSearch uses Geohash + BKD Tree internally,
+but there are critical differences:
+
+1. STORAGE:
+   - ElasticSearch: Disk-based (BKD Tree stored in Lucene segments)
+   - Redis Geo: In-memory (sorted set in RAM)
+   - In-memory is 50-100x faster!
+
+2. LATENCY:
+   - ElasticSearch: ~50-100ms (disk I/O + Lucene overhead)
+   - Redis Geo: <1ms (pure memory access)
+   - Uber needs <100ms TOTAL, can't afford 50-100ms just for geo query!
+
+3. CONSISTENCY:
+   - ElasticSearch: Eventually consistent (1-2s delay)
+   - Redis Geo: Immediate updates
+   - Driver moves → ElasticSearch still shows old location!
+
+4. TTL:
+   - ElasticSearch: No built-in TTL for geo data
+   - Redis Geo: Built-in TTL (auto-remove offline drivers)
+
+So while both use Geohash, Redis Geo is optimized for real-time,
+ElasticSearch is optimized for search + analytics."
+
+TRADE-OFFS:
+✅ Can do geospatial queries (uses Geohash + BKD Tree)
+✅ Scalable (horizontal sharding)
+❌ Eventually consistent: 1-2 second delay (UNACCEPTABLE for Uber!)
+❌ Slower: ~50-100ms vs Redis Geo <1ms (disk vs memory)
+❌ No TTL: Can't auto-remove offline drivers
+❌ Overkill: Don't need full-text search for driver matching
+❌ Disk-based: BKD Tree on disk vs Redis in-memory
+
+================================================================================
+WHY NOT ELASTICSEARCH FOR UBER? ⭐ CRITICAL INTERVIEW ANSWER
+================================================================================
+
+INTERVIEWER: "Why not use ElasticSearch for Uber driver matching?"
+
+YOU SHOULD SAY:
+
+"Great question! ElasticSearch is NOT suitable for Uber because:
+
+1. LATENCY REQUIREMENTS (Ultra-Low Latency Needed):
+   - Uber needs <100ms total matching time
+   - ElasticSearch: ~50-100ms query time
+   - Redis Geo: <1ms query time
+   - Redis is 50-100x FASTER!
+
+2. REAL-TIME UPDATES (Drivers move every 5 seconds):
+   - ElasticSearch: Eventually consistent (1-2 second delay)
+   - Driver at location A → moves to B → ElasticSearch still shows A
+   - This causes WRONG driver matches!
+   - Redis Geo: Immediate updates (in-memory)
+
+3. TTL SUPPORT (Auto-remove offline drivers):
+   - Redis: Built-in TTL (expire keys after 5 minutes)
+   - ElasticSearch: No TTL, need manual cleanup
+   - If driver goes offline, Redis auto-removes
+   - ElasticSearch would keep showing offline drivers
+
+4. SIMPLICITY (Don't need full-text search):
+   - Uber doesn't search for 'drivers named John'
+   - Just need: Find drivers within 5km
+   - Redis Geo is perfect for this simple use case
+   - ElasticSearch is overkill
+
+5. WHEN TO USE ELASTICSEARCH FOR UBER:
+   ✅ Search ride history: 'Find my ride to airport last week'
+   ✅ Search drivers by name: 'Find driver named John'
+   ✅ Analytics: 'Show heatmap of popular pickup locations'
+   ❌ Real-time driver matching: Use Redis Geo!
+
+6. UBER'S ACTUAL ARCHITECTURE:
+   - Redis Geo: Real-time driver locations (in-memory, <1ms)
+   - PostgreSQL: Rides, users, payments (ACID, source of truth)
+   - ElasticSearch: Search ride history, analytics (eventual consistency OK)
+   - Kafka: Stream ride events for analytics"
+
+================================================================================
+DECISION MATRIX: UBER SPECIFIC ⭐ MEMORIZE THIS
+================================================================================
+
+| Requirement | Redis Geo | ElasticSearch | Winner |
+|-------------|-----------|---------------|---------|
+| **Query latency** | <1ms | ~50-100ms | Redis (50-100x faster) |
+| **Real-time updates** | Immediate | 1-2s delay | Redis |
+| **TTL support** | ✅ Built-in | ❌ No | Redis |
+| **Consistency** | Strong | Eventual | Redis |
+| **Driver location updates** | Every 5s | Every 5s + 1-2s delay | Redis |
+| **Full-text search** | ❌ No | ✅ Yes | ElasticSearch |
+| **Scalability** | Shard by city | Shard by index | Tie |
+| **Setup complexity** | ✅ Simple | ❌ Complex | Redis |
+| **Cost** | ✅ Low | ❌ High | Redis |
+
+RECOMMENDATION FOR UBER: Redis Geo + Sharding ⭐ BEST
+1. Use Redis Geo for real-time driver matching (<1ms)
+2. Shard by city/region for scale (100K+ drivers per city)
+3. Replicate to backup Redis for durability
+4. Use PostgreSQL PostGIS for historical data
+5. Use ElasticSearch ONLY for search/analytics (not real-time matching)
+
+================================================================================
+MATCHING ALGORITHM (Deep Dive)
+================================================================================
+
+STEP 1: Find Nearby Drivers
+- Query Redis Geo: GEORADIUS pickup_location 5km
+- Returns list of driver IDs within 5km
+
+STEP 2: Filter Available Drivers
+- Filter drivers with is_online = true
+- Filter drivers not currently on a ride
+
+STEP 3: Rank Drivers
+- Score = (distance_weight × distance) + (rating_weight × (5 - rating))
+- Lower score = better match
+- Weights: distance_weight = 0.7, rating_weight = 0.3
+
+STEP 4: Send Requests
+- Send ride request to top 3 drivers via WebSocket
+- Set timeout: 15 seconds
+
+STEP 5: Handle Responses
+- First driver to accept wins
+- If no acceptance within 15s, expand radius to 10km and retry
+- If still no match, notify rider "No drivers available"
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+Assumptions:
+- 10 million rides/day
+- 1 million concurrent users (500K riders, 500K drivers)
+- Average ride duration: 20 minutes
+- Location updates every 5 seconds
+
+Traffic:
+- Ride requests: 10M / 86400 = 116 requests/sec
+- Location updates: 500K drivers × (1 update / 5 sec) = 100K updates/sec
+
+Storage:
+- Rides: 10M rides/day × 1KB/ride × 365 days = 3.65 TB/year
+- Users: 100M users × 1KB/user = 100 GB
+
+Compute:
+- Location Service: 1000 instances (100 updates/sec each)
+- Matching Service: 500 instances
+- Ride Service: 200 instances
+
+
+================================================================================
+DEEP DIVE TOPICS
+================================================================================
+
+1. HOW TO HANDLE HIGH CONCURRENCY FOR MATCHING?
+   - Use distributed locks (Redis) to prevent double-booking
+   - Optimistic locking: Check driver availability before assigning
+
+2. HOW TO OPTIMIZE LOCATION UPDATES?
+   - Use WebSocket for persistent connection (avoid HTTP overhead)
+   - Batch updates: Send location every 5 seconds instead of real-time
+   - Use Redis Geo for efficient geospatial queries
+
+3. HOW TO CALCULATE SURGE PRICING?
+   - Divide city into grid zones (e.g., 1km × 1km)
+   - Calculate demand/supply ratio per zone every 5 minutes
+   - Apply surge multiplier: 1.5x, 2x, 3x based on ratio
+
+4. HOW TO ENSURE PAYMENT RELIABILITY?
+   - Use idempotency keys to prevent double-charging
+   - Retry failed payments with exponential backoff
+   - Store payment status in database for audit trail
+
+5. HOW TO SCALE GLOBALLY?
+   - Multi-region deployment (US, EU, Asia)
+   - Route users to nearest region (low latency)
+   - Replicate user data across regions
+
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. REQUEST RIDE
+```
+POST /api/rides/request
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "pickup": {"lat": 12.9716, "lng": 77.5946},
+  "destination": {"lat": 12.9352, "lng": 77.6245},
+  "ride_type": "economy"  // economy, premium, shared
+}
+
+Response (201 Created):
+{
+  "ride_id": "ride_abc123",
+  "fare_estimate": 150.00,
+  "eta_minutes": 5,
+  "surge_multiplier": 1.5,
+  "status": "searching"
+}
+```
+
+2. GET NEARBY DRIVERS (Rider)
+```
+GET /api/drivers/nearby?lat=12.9716&lng=77.5946&radius=5
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "drivers": [
+    {
+      "driver_id": "driver_123",
+      "location": {"lat": 12.9720, "lng": 77.5950},
+      "distance_km": 0.5,
+      "eta_minutes": 2,
+      "rating": 4.8,
+      "vehicle": {
+        "type": "Sedan",
+        "model": "Honda City",
+        "license_plate": "KA01AB1234"
+      }
+    },
+    ...
+  ]
+}
+```
+
+3. GET RIDE STATUS
+```
+GET /api/rides/ride_abc123
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "ride_id": "ride_abc123",
+  "status": "in_progress",  // searching, matched, arriving, in_progress, completed
+  "driver": {
+    "driver_id": "driver_123",
+    "name": "John Doe",
+    "phone": "+91-9876543210",
+    "rating": 4.8,
+    "vehicle": {
+      "type": "Sedan",
+      "model": "Honda City",
+      "license_plate": "KA01AB1234",
+      "color": "White"
+    },
+    "location": {"lat": 12.9720, "lng": 77.5950}
+  },
+  "pickup": {"lat": 12.9716, "lng": 77.5946},
+  "destination": {"lat": 12.9352, "lng": 77.6245},
+  "fare_estimate": 150.00,
+  "eta_minutes": 3
+}
+```
+
+4. UPDATE DRIVER LOCATION (Driver)
+```
+POST /api/drivers/location
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "lat": 12.9720,
+  "lng": 77.5950,
+  "heading": 45,  // degrees (0-360)
+  "speed": 30  // km/h
+}
+
+Response (204 No Content)
+```
+
+5. ACCEPT RIDE (Driver)
+```
+POST /api/rides/ride_abc123/accept
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "ride_id": "ride_abc123",
+  "status": "matched",
+  "rider": {
+    "rider_id": "rider_456",
+    "name": "Jane Smith",
+    "phone": "+91-9876543211",
+    "rating": 4.9,
+    "pickup": {"lat": 12.9716, "lng": 77.5946}
+  },
+  "fare": 150.00
+}
+
+Response (409 Conflict) - Ride already accepted:
+{
+  "error": "ride_already_accepted",
+  "message": "This ride has been accepted by another driver"
+}
+```
+
+6. START RIDE (Driver)
+```
+POST /api/rides/ride_abc123/start
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "ride_id": "ride_abc123",
+  "status": "in_progress",
+  "started_at": "2024-01-01T10:00:00Z"
+}
+```
+
+7. COMPLETE RIDE (Driver)
+```
+POST /api/rides/ride_abc123/complete
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "distance_km": 8.5,
+  "duration_minutes": 25
+}
+
+Response (200 OK):
+{
+  "ride_id": "ride_abc123",
+  "status": "completed",
+  "final_fare": 165.00,
+  "distance_km": 8.5,
+  "duration_minutes": 25,
+  "payment_status": "charged",
+  "completed_at": "2024-01-01T10:25:00Z"
+}
+```
+
+8. RATE RIDE
+```
+POST /api/rides/ride_abc123/rate
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "rating": 5,
+  "feedback": "Great driver!"
+}
+
+Response (200 OK):
+{
+  "ride_id": "ride_abc123",
+  "rating": 5
+}
+```
+
+9. CANCEL RIDE
+```
+DELETE /api/rides/ride_abc123
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "ride_id": "ride_abc123",
+  "status": "cancelled",
+  "cancellation_fee": 20.00,  // If driver already en route
+  "refund_amount": 0.00
+}
+```
+
+10. GET FARE ESTIMATE
+```
+GET /api/pricing/estimate?pickup_lat=12.9716&pickup_lng=77.5946&dest_lat=12.9352&dest_lng=77.6245&ride_type=economy
+
+Response (200 OK):
+{
+  "distance_km": 8.5,
+  "duration_minutes": 25,
+  "base_fare": 50.00,
+  "per_km_rate": 10.00,
+  "per_minute_rate": 2.00,
+  "surge_multiplier": 1.5,
+  "estimated_fare": 165.00,
+  "fare_breakdown": {
+    "base": 50.00,
+    "distance": 85.00,
+    "time": 50.00,
+    "surge": 82.50,
+    "total": 165.00
+  }
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - Ride created
+204 No Content      - Location updated
+400 Bad Request     - Invalid coordinates
+401 Unauthorized    - Invalid/missing JWT
+404 Not Found       - Ride not found
+409 Conflict        - Ride already accepted
+422 Unprocessable Entity - No drivers available
+503 Service Unavailable - Matching service down
+
+================================================================================
+WEBSOCKET PROTOCOL (Real-time Updates)
+================================================================================
+
+CONNECTION:
+```
+ws://uber.com/ws
+Authorization: Bearer <JWT_TOKEN>
+
+// Server sends connection confirmation
+{
+  "type": "connected",
+  "user_id": "rider_456",
+  "session_id": "session_abc"
+}
+```
+
+RIDE REQUEST (Driver receives):
+```
+{
+  "type": "ride_request",
+  "ride_id": "ride_abc123",
+  "pickup": {"lat": 12.9716, "lng": 77.5946},
+  "destination": {"lat": 12.9352, "lng": 77.6245},
+  "fare": 150.00,
+  "distance_km": 0.5,
+  "eta_minutes": 2,
+  "expires_at": "2024-01-01T10:00:15Z"  // 15 seconds to accept
+}
+```
+
+DRIVER LOCATION UPDATE (Rider receives):
+```
+{
+  "type": "driver_location",
+  "ride_id": "ride_abc123",
+  "driver_id": "driver_123",
+  "location": {"lat": 12.9720, "lng": 77.5950},
+  "heading": 45,
+  "eta_minutes": 3
+}
+```
+
+RIDE STATUS UPDATE:
+```
+{
+  "type": "ride_status",
+  "ride_id": "ride_abc123",
+  "status": "matched",  // matched, arriving, in_progress, completed
+  "driver": {
+    "name": "John Doe",
+    "phone": "+91-9876543210",
+    "vehicle": "Honda City - KA01AB1234"
+  }
+}
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: POST /api/rides/request, GET /api/drivers/nearby, POST /api/drivers/location,
+   POST /api/rides/:id/accept, POST /api/rides/:id/start, POST /api/rides/:id/complete
+
+Q2: How do you match riders with drivers?
+A: Query Redis Geo for nearby drivers (5km), rank by distance + rating,
+   send request to top 3 via WebSocket, first to accept wins
+
+Q3: How do you track driver location in real-time?
+A: Driver sends location every 5 seconds via WebSocket, store in Redis Geo,
+   publish to Kafka for analytics
+
+Q4: How does surge pricing work?
+A: Divide city into grid zones, calculate demand/supply ratio every 5 minutes,
+   apply surge multiplier (1.5x, 2x, 3x) based on ratio
+
+Q5: What if multiple drivers accept the same ride?
+A: Use distributed lock (Redis) or optimistic locking, first to acquire lock wins,
+   return 409 Conflict to others
+
+Q6: How do you calculate ETA?
+A: Use Google Maps Distance Matrix API with current traffic data
+
+Q7: What status code for no drivers available?
+A: 422 Unprocessable Entity
+
+Q8: How do you prevent double-charging?
+A: Use idempotency keys in payment requests, store payment status in DB
+
+COST: ~$500K/month for 10M rides/day, 1M concurrent users
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+
+

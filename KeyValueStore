@@ -1,0 +1,332 @@
+================================================================================
+KEY-VALUE STORE - DISTRIBUTED CACHE/DATABASE
+================================================================================
+🟢 LEVEL 1 - EASY (In-memory storage, hash table, persistence)
+
+PROBLEM: Build distributed key-value store like Redis/Memcached
+- Store key-value pairs in memory
+- Fast reads/writes (<1ms)
+- Support expiration (TTL)
+- Persistence (optional)
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. BASIC OPERATIONS ⭐ CORE
+   - GET(key) → value
+   - SET(key, value)
+   - DELETE(key)
+   - EXISTS(key)
+
+2. EXPIRATION
+   - SET(key, value, TTL)
+   - Auto-delete expired keys
+
+3. DATA STRUCTURES
+   - Strings
+   - Lists (LPUSH, RPUSH, LPOP, RPOP)
+   - Sets (SADD, SREM, SMEMBERS)
+   - Sorted Sets (ZADD, ZRANGE)
+   - Hashes (HSET, HGET, HGETALL)
+
+4. PERSISTENCE (Optional)
+   - Snapshot (save to disk every N seconds)
+   - AOF (Append-Only File, log every write)
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 100K requests/sec
+   - Support 100GB-1TB data
+   - Horizontal scaling (sharding)
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Master-slave replication
+   - Auto-failover
+
+3. LATENCY
+   - GET: <1ms (p95)
+   - SET: <2ms (p95)
+   - In-memory operations
+
+4. CONSISTENCY
+   - Strong consistency (single master)
+   - Eventual consistency for replicas
+
+5. DURABILITY
+   - Optional (trade-off with performance)
+   - AOF: Sync every 1s (lose <1s data)
+   - Snapshot: Every 5 minutes
+
+6. PARTITION TOLERANCE
+   - Handle network partitions
+   - Consistent hashing for sharding
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+SINGLE NODE:
+```
+class KeyValueStore:
+    def __init__(self):
+        self.data = {}  // Hash table
+        self.expiration = {}  // Key → expiration timestamp
+    
+    def get(self, key):
+        // Check if expired
+        if key in self.expiration and self.expiration[key] < now():
+            self.delete(key)
+            return None
+        
+        return self.data.get(key)
+    
+    def set(self, key, value, ttl=None):
+        self.data[key] = value
+        
+        if ttl:
+            self.expiration[key] = now() + ttl
+    
+    def delete(self, key):
+        if key in self.data:
+            del self.data[key]
+        if key in self.expiration:
+            del self.expiration[key]
+```
+
+DISTRIBUTED (Sharding):
+```
+class DistributedKeyValueStore:
+    def __init__(self, nodes):
+        self.nodes = nodes  // List of KV store nodes
+    
+    def getNode(self, key):
+        // Consistent hashing
+        hash = hashCode(key)
+        index = hash % len(self.nodes)
+        return self.nodes[index]
+    
+    def get(self, key):
+        node = self.getNode(key)
+        return node.get(key)
+    
+    def set(self, key, value, ttl=None):
+        node = self.getNode(key)
+        node.set(key, value, ttl)
+```
+
+================================================================================
+EXPIRATION STRATEGIES
+================================================================================
+
+STRATEGY 1: Lazy Deletion
+```
+function get(key):
+    if key in expiration and expiration[key] < now():
+        delete(key)
+        return None
+    return data[key]
+```
+TRADE-OFF: ✅ Simple, ❌ Memory leak (expired keys not accessed)
+
+STRATEGY 2: Active Deletion
+```
+// Background thread runs every 100ms
+function cleanupExpiredKeys():
+    while True:
+        // Sample 20 random keys
+        keys = random.sample(data.keys(), 20)
+        
+        for key in keys:
+            if key in expiration and expiration[key] < now():
+                delete(key)
+        
+        sleep(0.1)
+```
+TRADE-OFF: ✅ Proactive cleanup, ❌ CPU overhead
+
+STRATEGY 3: Hybrid (Redis approach) ⭐
+- Lazy deletion on GET
+- Active deletion (sample random keys every 100ms)
+
+================================================================================
+PERSISTENCE
+================================================================================
+
+APPROACH 1: Snapshot (RDB)
+```
+// Save snapshot every 5 minutes
+function saveSnapshot():
+    while True:
+        // Serialize data to disk
+        with open("dump.rdb", "wb") as f:
+            pickle.dump(data, f)
+        
+        sleep(300)  // 5 minutes
+```
+TRADE-OFF: ✅ Fast, ❌ Data loss (up to 5 minutes)
+
+APPROACH 2: Append-Only File (AOF)
+```
+// Log every write operation
+function set(key, value):
+    data[key] = value
+    
+    // Append to log file
+    with open("appendonly.aof", "a") as f:
+        f.write(f"SET {key} {value}\n")
+```
+TRADE-OFF: ✅ Durable (no data loss), ❌ Slower, ❌ Large file
+
+APPROACH 3: Hybrid (Redis approach) ⭐
+- AOF for durability
+- Periodic snapshot for compaction
+- Replay AOF on startup
+
+================================================================================
+REPLICATION
+================================================================================
+
+MASTER-SLAVE REPLICATION:
+```
+class Master:
+    def set(self, key, value):
+        self.data[key] = value
+        
+        // Replicate to slaves
+        for slave in self.slaves:
+            slave.replicate("SET", key, value)
+
+class Slave:
+    def replicate(self, operation, key, value):
+        if operation == "SET":
+            self.data[key] = value
+        elif operation == "DELETE":
+            del self.data[key]
+```
+
+TRADE-OFF:
+- ✅ High availability (read from slaves)
+- ❌ Eventual consistency (slaves lag behind master)
+
+================================================================================
+EVICTION POLICIES
+================================================================================
+
+When memory is full, which key to evict?
+
+1. LRU (Least Recently Used) ⭐ STANDARD
+```
+class LRUCache:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.cache = OrderedDict()
+    
+    def get(self, key):
+        if key in self.cache:
+            // Move to end (most recently used)
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        return None
+    
+    def set(self, key, value):
+        if key in self.cache:
+            self.cache.move_to_end(key)
+        self.cache[key] = value
+        
+        if len(self.cache) > self.capacity:
+            // Evict least recently used
+            self.cache.popitem(last=False)
+```
+
+2. LFU (Least Frequently Used)
+3. Random
+4. TTL (evict keys with shortest TTL first)
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+```python
+import time
+import pickle
+from collections import OrderedDict
+
+class KeyValueStore:
+    def __init__(self, capacity=10000):
+        self.data = OrderedDict()
+        self.expiration = {}
+        self.capacity = capacity
+    
+    def get(self, key):
+        # Check expiration
+        if key in self.expiration and self.expiration[key] < time.time():
+            self.delete(key)
+            return None
+        
+        if key in self.data:
+            # LRU: Move to end
+            self.data.move_to_end(key)
+            return self.data[key]
+        
+        return None
+    
+    def set(self, key, value, ttl=None):
+        if key in self.data:
+            self.data.move_to_end(key)
+        
+        self.data[key] = value
+        
+        if ttl:
+            self.expiration[key] = time.time() + ttl
+        
+        # Evict if over capacity
+        if len(self.data) > self.capacity:
+            self.data.popitem(last=False)
+    
+    def delete(self, key):
+        if key in self.data:
+            del self.data[key]
+        if key in self.expiration:
+            del self.expiration[key]
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. GET
+GET /api/kv/{key}
+Response (200): {"value": "hello"}
+Response (404): {"error": "key not found"}
+
+2. SET
+POST /api/kv/{key}
+{"value": "hello", "ttl": 3600}
+Response (201): {"key": "mykey", "expires_at": "2024-01-01T01:00:00Z"}
+
+3. DELETE
+DELETE /api/kv/{key}
+Response (204)
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 204 No Content, 404 Not Found
+
+INTERVIEW Q&A:
+Q: What operations?
+A: GET, SET, DELETE, EXISTS, EXPIRE
+
+Q: How do you handle expiration?
+A: Lazy deletion (check on GET) + active deletion (background thread samples random keys)
+
+Q: What eviction policy?
+A: LRU (Least Recently Used) - evict least recently accessed key when memory full
+
+COST: ~$200/month for single node (r5.large)
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

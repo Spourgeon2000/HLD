@@ -1,0 +1,349 @@
+================================================================================
+HEALTH CHECK - SERVICE MONITORING SYSTEM
+================================================================================
+🟢 LEVEL 1 - EASY (Liveness, readiness, monitoring)
+
+PROBLEM: Monitor service health and availability
+- Check if service is alive (liveness)
+- Check if service is ready to serve traffic (readiness)
+- Alert when service is unhealthy
+
+KEY CHALLENGES:
+1. LIVENESS: Is service running?
+2. READINESS: Is service ready to handle requests?
+3. DEPENDENCIES: Are dependencies (DB, cache) healthy?
+4. ALERTING: Notify when service is unhealthy
+
+================================================================================
+TYPES OF HEALTH CHECKS
+================================================================================
+
+1. LIVENESS PROBE
+   - Is the service alive?
+   - If fails → restart service
+   - Example: HTTP GET /health/live
+
+2. READINESS PROBE
+   - Is the service ready to serve traffic?
+   - If fails → remove from load balancer
+   - Example: HTTP GET /health/ready
+
+3. STARTUP PROBE
+   - Has the service finished starting up?
+   - Used for slow-starting services
+   - Example: HTTP GET /health/startup
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. AVAILABILITY
+   - 99.99% uptime (critical for monitoring)
+   - Multi-AZ deployment
+   - Health check the health checker!
+
+2. LATENCY
+   - Health check response: <100ms (p95)
+   - Check interval: 10-30s
+
+3. RELIABILITY
+   - False positive rate: <0.1%
+   - Alert on 3 consecutive failures (not 1)
+
+4. SCALABILITY
+   - Support 10K services
+   - Handle 100K health checks/min
+
+5. OBSERVABILITY
+   - Track health check history
+   - Dashboard showing service health
+
+6. ALERTING
+   - Alert within 1 minute of failure
+   - Deduplication (don't spam alerts)
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+BASIC HEALTH CHECK:
+```python
+from flask import Flask, jsonify
+import time
+
+app = Flask(__name__)
+
+class HealthChecker:
+    def __init__(self):
+        self.startTime = time.time()
+        self.ready = False
+    
+    def isLive(self):
+        // Service is alive if process is running
+        return True
+    
+    def isReady(self):
+        // Service is ready if:
+        // 1. Finished initialization
+        // 2. Dependencies are healthy
+        
+        if not self.ready:
+            return False
+        
+        // Check dependencies
+        if not self.checkDatabase():
+            return False
+        
+        if not self.checkCache():
+            return False
+        
+        return True
+    
+    def checkDatabase(self):
+        try:
+            db.execute("SELECT 1")
+            return True
+        except:
+            return False
+    
+    def checkCache(self):
+        try:
+            redis.ping()
+            return True
+        except:
+            return False
+    
+    def getStatus(self):
+        return {
+            "status": "healthy" if self.isReady() else "unhealthy",
+            "uptime": time.time() - self.startTime,
+            "dependencies": {
+                "database": self.checkDatabase(),
+                "cache": self.checkCache()
+            }
+        }
+
+healthChecker = HealthChecker()
+
+@app.route("/health/live")
+def liveness():
+    if healthChecker.isLive():
+        return jsonify({"status": "alive"}), 200
+    else:
+        return jsonify({"status": "dead"}), 503
+
+@app.route("/health/ready")
+def readiness():
+    if healthChecker.isReady():
+        return jsonify({"status": "ready"}), 200
+    else:
+        return jsonify({"status": "not ready"}), 503
+
+@app.route("/health")
+def health():
+    status = healthChecker.getStatus()
+    statusCode = 200 if status["status"] == "healthy" else 503
+    return jsonify(status), statusCode
+
+# Initialization
+def initialize():
+    // Simulate slow startup
+    time.sleep(10)
+    healthChecker.ready = True
+
+Thread(target=initialize, daemon=True).start()
+```
+
+================================================================================
+KUBERNETES HEALTH CHECKS
+================================================================================
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: my-service
+spec:
+  containers:
+  - name: my-service
+    image: my-service:latest
+    
+    # Liveness probe (restart if fails)
+    livenessProbe:
+      httpGet:
+        path: /health/live
+        port: 8080
+      initialDelaySeconds: 30
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+    
+    # Readiness probe (remove from load balancer if fails)
+    readinessProbe:
+      httpGet:
+        path: /health/ready
+        port: 8080
+      initialDelaySeconds: 10
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+    
+    # Startup probe (for slow-starting services)
+    startupProbe:
+      httpGet:
+        path: /health/startup
+        port: 8080
+      initialDelaySeconds: 0
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 30  # 30 * 10 = 300 seconds max startup time
+```
+
+================================================================================
+ADVANCED HEALTH CHECKS
+================================================================================
+
+CIRCUIT BREAKER INTEGRATION:
+```python
+class AdvancedHealthChecker:
+    def __init__(self):
+        self.circuitBreakers = {}
+    
+    def checkDependency(self, name, checkFunc):
+        if name not in self.circuitBreakers:
+            self.circuitBreakers[name] = CircuitBreaker()
+        
+        try:
+            self.circuitBreakers[name].call(checkFunc)
+            return True
+        except:
+            return False
+    
+    def getStatus(self):
+        dependencies = {}
+        
+        dependencies["database"] = self.checkDependency("database", lambda: db.execute("SELECT 1"))
+        dependencies["cache"] = self.checkDependency("cache", lambda: redis.ping())
+        dependencies["external_api"] = self.checkDependency("external_api", lambda: http.get("https://api.example.com/health"))
+        
+        allHealthy = all(dependencies.values())
+        
+        return {
+            "status": "healthy" if allHealthy else "degraded",
+            "dependencies": dependencies,
+            "circuit_breakers": {
+                name: breaker.state.value
+                for name, breaker in self.circuitBreakers.items()
+            }
+        }
+```
+
+METRICS INTEGRATION:
+```python
+class MetricsHealthChecker:
+    def __init__(self):
+        self.metrics = {
+            "request_count": 0,
+            "error_count": 0,
+            "latency_sum": 0
+        }
+    
+    def recordRequest(self, latency, error=False):
+        self.metrics["request_count"] += 1
+        self.metrics["latency_sum"] += latency
+        
+        if error:
+            self.metrics["error_count"] += 1
+    
+    def getStatus(self):
+        errorRate = self.metrics["error_count"] / max(self.metrics["request_count"], 1)
+        avgLatency = self.metrics["latency_sum"] / max(self.metrics["request_count"], 1)
+        
+        // Unhealthy if error rate > 10% or avg latency > 1 second
+        healthy = errorRate < 0.1 and avgLatency < 1.0
+        
+        return {
+            "status": "healthy" if healthy else "unhealthy",
+            "metrics": {
+                "error_rate": errorRate,
+                "avg_latency": avgLatency,
+                "request_count": self.metrics["request_count"]
+            }
+        }
+```
+
+================================================================================
+MONITORING & ALERTING
+================================================================================
+
+```python
+class HealthMonitor:
+    def __init__(self, services):
+        self.services = services  // List of service URLs
+        self.alerts = []
+    
+    def checkAll(self):
+        for service in self.services:
+            try:
+                response = http.get(f"{service}/health", timeout=5)
+                
+                if response.status_code != 200:
+                    self.alert(service, "unhealthy", response.json())
+            except Exception as e:
+                self.alert(service, "unreachable", str(e))
+    
+    def alert(self, service, status, details):
+        alert = {
+            "service": service,
+            "status": status,
+            "details": details,
+            "timestamp": time.time()
+        }
+        
+        self.alerts.append(alert)
+        
+        // Send alert (email, Slack, PagerDuty)
+        sendSlackAlert(f"Service {service} is {status}: {details}")
+    
+    def run(self):
+        while True:
+            self.checkAll()
+            time.sleep(60)  // Check every minute
+
+# Usage
+monitor = HealthMonitor([
+    "http://user-service:8080",
+    "http://order-service:8080",
+    "http://payment-service:8080"
+])
+
+Thread(target=monitor.run, daemon=True).start()
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. HEALTH CHECK
+GET /health
+Response (200): {"status": "healthy", "uptime": 86400, "dependencies": {"db": "healthy", "redis": "healthy"}}
+Response (503): {"status": "unhealthy", "reason": "Database connection failed"}
+
+HTTP STATUS CODES:
+200 OK (healthy), 503 Service Unavailable (unhealthy)
+
+INTERVIEW Q&A:
+Q: What should health check include?
+A: Service status, database connectivity, external dependencies, disk space, memory
+
+Q: How often to check?
+A: Every 10-30 seconds (balance between responsiveness and overhead)
+
+Q: What endpoint?
+A: GET /health (standard convention)
+
+COST: Minimal (pattern, not infrastructure)
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

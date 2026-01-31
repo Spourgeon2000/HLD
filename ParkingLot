@@ -1,0 +1,350 @@
+================================================================================
+PARKING LOT - PARKING MANAGEMENT SYSTEM
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Concurrency, spot allocation, pricing)
+
+PROBLEM: Build parking lot management system
+- Track available spots
+- Assign spots to vehicles
+- Calculate parking fees
+- Handle multiple floors, spot types
+
+KEY CHALLENGES:
+1. CONCURRENCY: Multiple vehicles trying to park simultaneously
+2. SPOT ALLOCATION: Assign nearest available spot
+3. PRICING: Different rates for different spot types
+4. SCALABILITY: 1000 spots, 100 entries/exits per hour
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. PARKING ⭐ CORE
+   - Vehicle enters, get ticket
+   - Assign parking spot (nearest available)
+   - Vehicle exits, calculate fee
+
+2. SPOT TYPES
+   - Compact (motorcycles, small cars)
+   - Regular (cars)
+   - Large (trucks, vans)
+   - Handicapped
+
+3. PRICING
+   - Hourly rate (different for spot types)
+   - Daily maximum
+   - Monthly pass
+
+4. MONITORING
+   - Track available spots per floor
+   - Display on entry screen
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Support 1000+ parking spots
+   - Handle 100 entries/exits per hour
+   - Horizontal scaling (multiple parking lots)
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Backup power for entry/exit gates
+   - Manual override if system down
+
+3. LATENCY
+   - Entry: <5s (scan ticket, assign spot)
+   - Exit: <10s (calculate fee, process payment)
+   - Spot availability check: <100ms
+
+4. CONSISTENCY
+   - Strong consistency for spot assignment (prevent double-booking)
+   - Real-time spot availability updates
+
+5. DURABILITY
+   - Tickets: Store in database (never lose)
+   - Payment records: ACID transactions
+
+6. RELIABILITY
+   - Automatic gate opening on payment
+   - Alert on gate malfunction
+   - Backup payment terminal
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Entry/Exit  │
+                    │  Terminals   │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Parking System       │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Redis Cache   │  │ Payment       │
+│ (Spots,       │  │ (Available    │  │ Gateway       │
+│  Tickets)     │  │  Spots)       │  │               │
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DESIGN
+================================================================================
+
+CLASSES:
+```python
+class ParkingLot:
+    def __init__(self, floors):
+        self.floors = floors
+        self.availableSpots = {}  // spotType → list of spots
+    
+    def parkVehicle(self, vehicle):
+        // Find available spot
+        spot = self.findAvailableSpot(vehicle.type)
+        
+        if not spot:
+            return None
+        
+        // Assign spot
+        spot.assignVehicle(vehicle)
+        
+        // Generate ticket
+        ticket = Ticket(vehicle, spot, now())
+        
+        return ticket
+    
+    def findAvailableSpot(self, vehicleType):
+        // Get compatible spot types
+        spotTypes = self.getCompatibleSpotTypes(vehicleType)
+        
+        // Find nearest available spot
+        for spotType in spotTypes:
+            if self.availableSpots[spotType]:
+                return self.availableSpots[spotType].pop(0)
+        
+        return None
+    
+    def getCompatibleSpotTypes(self, vehicleType):
+        if vehicleType == "MOTORCYCLE":
+            return ["COMPACT", "REGULAR", "LARGE"]
+        elif vehicleType == "CAR":
+            return ["REGULAR", "LARGE"]
+        elif vehicleType == "TRUCK":
+            return ["LARGE"]
+    
+    def exitVehicle(self, ticket):
+        // Calculate fee
+        fee = self.calculateFee(ticket)
+        
+        // Process payment
+        payment = processPayment(fee)
+        
+        if payment.success:
+            // Release spot
+            ticket.spot.releaseVehicle()
+            self.availableSpots[ticket.spot.type].append(ticket.spot)
+            
+            return fee
+        
+        return None
+    
+    def calculateFee(self, ticket):
+        duration = now() - ticket.entryTime
+        hours = ceil(duration / 3600)
+        
+        // Hourly rate based on spot type
+        rates = {
+            "COMPACT": 2,
+            "REGULAR": 3,
+            "LARGE": 5,
+            "HANDICAPPED": 0
+        }
+        
+        hourlyRate = rates[ticket.spot.type]
+        fee = hours * hourlyRate
+        
+        // Daily maximum
+        dailyMax = hourlyRate * 24
+        fee = min(fee, dailyMax)
+        
+        return fee
+
+class ParkingSpot:
+    def __init__(self, id, type, floor):
+        self.id = id
+        self.type = type  // "COMPACT", "REGULAR", "LARGE", "HANDICAPPED"
+        self.floor = floor
+        self.vehicle = None
+        self.available = True
+    
+    def assignVehicle(self, vehicle):
+        self.vehicle = vehicle
+        self.available = False
+    
+    def releaseVehicle(self):
+        self.vehicle = None
+        self.available = True
+
+class Ticket:
+    def __init__(self, vehicle, spot, entryTime):
+        self.id = generateId()
+        self.vehicle = vehicle
+        self.spot = spot
+        self.entryTime = entryTime
+
+class Vehicle:
+    def __init__(self, licensePlate, type):
+        self.licensePlate = licensePlate
+        self.type = type  // "MOTORCYCLE", "CAR", "TRUCK"
+```
+
+================================================================================
+CONCURRENCY HANDLING
+================================================================================
+
+PROBLEM: Multiple vehicles trying to park simultaneously
+
+SOLUTION: Pessimistic Locking ⭐
+```python
+def parkVehicle(vehicle):
+    transaction.begin()
+    
+    // Lock available spots (prevent concurrent assignment)
+    spots = db.query("SELECT * FROM spots WHERE available=true AND type IN (?) FOR UPDATE",
+                     getCompatibleSpotTypes(vehicle.type))
+    
+    if not spots:
+        transaction.rollback()
+        return None
+    
+    // Assign first available spot
+    spot = spots[0]
+    
+    // Mark as occupied
+    db.update("UPDATE spots SET available=false, vehicle_id=? WHERE spot_id=?",
+              vehicle.id, spot.id)
+    
+    // Create ticket
+    ticketId = db.insert("INSERT INTO tickets (vehicle_id, spot_id, entry_time) VALUES (?, ?, ?)",
+                         vehicle.id, spot.id, now())
+    
+    transaction.commit()
+    
+    return ticketId
+```
+
+TRADE-OFF:
+- ✅ Prevents double-assignment (guaranteed)
+- ❌ Slower (locks block other transactions)
+
+================================================================================
+SPOT ALLOCATION STRATEGY
+================================================================================
+
+STRATEGY 1: Nearest to Entry
+```
+function findNearestSpot(vehicleType, entryGate):
+    spots = db.query("SELECT * FROM spots WHERE available=true AND type IN (?) ORDER BY distance_from_gate(?, spot_id) ASC LIMIT 1",
+                     getCompatibleSpotTypes(vehicleType), entryGate)
+    return spots[0]
+```
+
+STRATEGY 2: Fill Lower Floors First
+```
+function findSpot(vehicleType):
+    spots = db.query("SELECT * FROM spots WHERE available=true AND type IN (?) ORDER BY floor ASC, spot_number ASC LIMIT 1",
+                     getCompatibleSpotTypes(vehicleType))
+    return spots[0]
+```
+
+STRATEGY 3: Distribute Evenly
+```
+function findSpot(vehicleType):
+    // Get floor with most available spots
+    floor = db.query("SELECT floor, COUNT(*) as available FROM spots WHERE available=true AND type IN (?) GROUP BY floor ORDER BY available DESC LIMIT 1",
+                     getCompatibleSpotTypes(vehicleType))
+    
+    // Get spot on that floor
+    spot = db.query("SELECT * FROM spots WHERE available=true AND type IN (?) AND floor=? LIMIT 1",
+                    getCompatibleSpotTypes(vehicleType), floor.floor)
+    
+    return spot
+```
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE spots (
+    spot_id BIGINT PRIMARY KEY,
+    spot_number VARCHAR(10),
+    type VARCHAR(20),  -- "COMPACT", "REGULAR", "LARGE", "HANDICAPPED"
+    floor INT,
+    available BOOLEAN,
+    vehicle_id BIGINT,
+    INDEX idx_available_type (available, type),
+    INDEX idx_floor (floor)
+);
+
+CREATE TABLE tickets (
+    ticket_id BIGINT PRIMARY KEY,
+    vehicle_id BIGINT,
+    spot_id BIGINT,
+    entry_time TIMESTAMP,
+    exit_time TIMESTAMP,
+    fee DECIMAL(10,2),
+    INDEX idx_vehicle (vehicle_id)
+);
+
+CREATE TABLE vehicles (
+    vehicle_id BIGINT PRIMARY KEY,
+    license_plate VARCHAR(20),
+    type VARCHAR(20),  -- "MOTORCYCLE", "CAR", "TRUCK"
+    INDEX idx_license (license_plate)
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. PARK VEHICLE
+POST /api/parking/park
+{"license_plate": "ABC123", "vehicle_type": "CAR"}
+Response (201): {"ticket_id": "ticket_123", "spot_id": "A-15", "entry_time": "2024-01-01T10:00:00Z"}
+Response (422): {"error": "no_spots_available"}
+
+2. EXIT VEHICLE
+POST /api/parking/exit
+{"ticket_id": "ticket_123"}
+Response (200): {"fee": 15.00, "duration_hours": 3}
+
+3. GET AVAILABLE SPOTS
+GET /api/parking/spots?vehicle_type=CAR
+Response (200): {"available_spots": 50, "total_spots": 100}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 404 Not Found, 422 No Spots Available
+
+INTERVIEW Q&A:
+Q: How do you find available spot?
+A: Query database for spots with status='available' and type matching vehicle
+
+Q: How do you calculate fee?
+A: (exit_time - entry_time) × hourly_rate, round up to nearest hour
+
+Q: What API endpoints?
+A: POST /api/parking/park, POST /api/parking/exit, GET /api/parking/spots
+
+COST: ~$500/month for 1000 spots
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

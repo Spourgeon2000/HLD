@@ -1,0 +1,927 @@
+================================================================================
+YELP - LOCATION-BASED BUSINESS SEARCH
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Geospatial search, indexing, aggregation)
+
+PROBLEM: Build location-based business search like Yelp/Google Maps
+- Search businesses near user (within 5 miles)
+- Filter by category, rating, price
+- Handle 100M businesses, 10K searches/sec
+
+KEY CHALLENGES:
+1. GEOSPATIAL SEARCH: Find businesses within radius efficiently
+2. INDEXING: Index 100M businesses for fast search
+3. AGGREGATION: Calculate average rating from millions of reviews
+4. SCALABILITY: 10K searches/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. SEARCH ⭐ CORE
+   - Search businesses by location (lat, lon, radius)
+   - Filter by category (restaurant, hotel, etc.)
+   - Filter by rating (4+ stars)
+   - Filter by price ($, $$, $$$, $$$$)
+   - Sort by distance, rating, popularity
+
+2. BUSINESS MANAGEMENT
+   - Add/update business
+   - Add photos
+   - Add hours, contact info
+
+3. REVIEWS
+   - Write review (1-5 stars, text)
+   - Upload photos
+   - Upvote/downvote reviews
+
+4. AGGREGATION
+   - Calculate average rating
+   - Count reviews
+   - Trending businesses
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 100M businesses, 1B reviews
+   - Support 1.2K searches/sec
+   - Horizontal scaling of services
+   - Database sharding by location
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Multi-region deployment
+   - Graceful degradation (show cached results if DB slow)
+
+3. LATENCY
+   - Search: <500ms (p95)
+   - Business page: <200ms (p95)
+   - Geospatial query: <100ms (p95)
+
+4. CONSISTENCY
+   - Eventual consistency for reviews (acceptable 5s delay)
+   - Strong consistency for business info
+
+5. DURABILITY
+   - Reviews: Never lose data (replicate to 3+ nodes)
+   - Photos: Store in S3 (99.999999999% durability)
+
+6. SECURITY
+   - HTTPS for all traffic
+   - Authentication: OAuth 2.0 / JWT
+   - Rate limiting: 100 searches/min per user
+   - Review spam detection
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- Businesses: 100M
+- Reviews: 1B (10 reviews per business)
+- Searches/day: 100M
+- Searches/sec: 100M / 86400 = 1.2K searches/sec
+
+STORAGE:
+- Businesses: 100M × 1 KB = 100 GB
+- Reviews: 1B × 500 bytes = 500 GB
+- Photos: 100M businesses × 10 photos × 1 MB = 1 PB
+
+COST: ~$50K/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ ElasticSearch │  │ Redis Cache   │  │ S3 (Photos)   │
+│ (Businesses)  │  │ (Geospatial)  │  │               │  │               │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: GEOSPATIAL SEARCH ⭐ INTERVIEW FAVORITE
+================================================================================
+
+PROBLEM: Find restaurants within 5 km of (lat=37.7749, lon=-122.4194) San Francisco
+
+GEOSPATIAL INDEXING OPTIONS:
+
+OPTION 1: Naive (Scan All) ❌ DON'T USE
+```
+function searchBusinesses(lat, lon, radius):
+    businesses = db.query("SELECT * FROM businesses")
+
+    results = []
+    for business in businesses:
+        distance = haversineDistance(lat, lon, business.lat, business.lon)
+        if distance <= radius:
+            results.append(business)
+
+    return results
+
+function haversineDistance(lat1, lon1, lat2, lon2):
+    R = 6371  // Earth radius in km
+    dLat = radians(lat2 - lat1)
+    dLon = radians(lon2 - lon1)
+    a = sin(dLat/2)^2 + cos(lat1) * cos(lat2) * sin(dLon/2)^2
+    c = 2 * atan2(sqrt(a), sqrt(1-a))
+    return R * c
+```
+TRADE-OFF: ❌ O(n) - Scan all 100M businesses (too slow!)
+
+OPTION 2: Geohash ⭐ RECOMMENDED FOR YELP
+```
+import geohash
+
+// Geohash: Encode lat/lon into base32 string
+// Nearby locations have similar prefixes
+// Example: "9q8yy" (San Francisco, precision 5 = ~5km)
+
+function searchBusinesses(lat, lon, radius, category, minRating):
+    // Get geohash of search location (precision 6 = ~1.2km)
+    centerHash = geohash.encode(lat, lon, precision=6)
+
+    // Get neighboring geohashes (9 cells total)
+    neighbors = geohash.neighbors(centerHash)
+    neighbors.append(centerHash)
+
+    // Query businesses in these geohashes
+    businesses = db.query("""
+        SELECT business_id, name, rating, category,
+               ST_Distance_Sphere(
+                   point(longitude, latitude),
+                   point(?, ?)
+               ) AS distance
+        FROM businesses
+        WHERE geohash IN (?)
+        AND category = ?
+        AND rating >= ?
+        HAVING distance <= ?
+        ORDER BY distance
+        LIMIT 100
+    """, lon, lat, neighbors, category, minRating, radius * 1000)
+
+    return businesses
+
+// Index creation
+CREATE INDEX idx_geohash_category ON businesses(geohash, category, rating);
+
+// Geohash storage
+ALTER TABLE businesses ADD COLUMN geohash VARCHAR(12);
+UPDATE businesses SET geohash = geohash_encode(latitude, longitude, 6);
+```
+
+GEOHASH PRECISION FOR YELP:
+- Precision 5: ±5 km (city-level search)
+- Precision 6: ±1.2 km ⭐ RECOMMENDED (neighborhood search)
+- Precision 7: ±152 m (street-level search)
+
+TRADE-OFFS:
+✅ Fast: O(log n) with index
+✅ Simple: Works with any SQL database
+✅ Shardable: Shard by geohash prefix (e.g., "9q" = San Francisco)
+✅ Cacheable: Cache results by geohash
+❌ Edge cases: Businesses near cell boundaries may be missed
+❌ Need to query 9 cells (center + 8 neighbors)
+
+OPTION 3: QuadTree (In-Memory)
+```
+class QuadTree:
+    def __init__(self, boundary, capacity=100):
+        self.boundary = boundary  # Rectangle(minLat, minLon, maxLat, maxLon)
+        self.capacity = capacity
+        self.businesses = []
+        self.divided = False
+        self.nw = self.ne = self.sw = self.se = None
+
+    def insert(self, business):
+        if not self.boundary.contains(business.lat, business.lon):
+            return False
+
+        if len(self.businesses) < self.capacity:
+            self.businesses.append(business)
+            return True
+
+        if not self.divided:
+            self.subdivide()
+
+        return (self.nw.insert(business) or self.ne.insert(business) or
+                self.sw.insert(business) or self.se.insert(business))
+
+    def queryRadius(self, lat, lon, radius):
+        found = []
+        circle = Circle(lat, lon, radius)
+
+        if not self.boundary.intersects(circle):
+            return found
+
+        for business in self.businesses:
+            if haversineDistance(lat, lon, business.lat, business.lon) <= radius:
+                found.append(business)
+
+        if self.divided:
+            found.extend(self.nw.queryRadius(lat, lon, radius))
+            found.extend(self.ne.queryRadius(lat, lon, radius))
+            found.extend(self.sw.queryRadius(lat, lon, radius))
+            found.extend(self.se.queryRadius(lat, lon, radius))
+
+        return found
+```
+
+TRADE-OFFS:
+✅ Fast: O(log n) query
+✅ Good for static data
+❌ In-memory only (not scalable for 100M businesses)
+❌ Rebuild entire tree on updates
+❌ Unbalanced if data clustered
+
+OPTION 4: R-tree (PostgreSQL GiST)
+```
+-- Enable PostGIS extension
+CREATE EXTENSION postgis;
+
+-- Add geometry column
+ALTER TABLE businesses ADD COLUMN location GEOGRAPHY(POINT, 4326);
+UPDATE businesses SET location = ST_SetSRID(ST_MakePoint(longitude, latitude), 4326);
+
+-- Create R-tree spatial index (GiST)
+CREATE INDEX idx_location ON businesses USING GIST(location);
+
+-- Query within radius
+function searchBusinesses(lat, lon, radius, category, minRating):
+    results = db.query("""
+        SELECT business_id, name, rating, category,
+               ST_Distance(location, ST_MakePoint(?, ?)::geography) AS distance
+        FROM businesses
+        WHERE ST_DWithin(
+            location,
+            ST_MakePoint(?, ?)::geography,
+            ?
+        )
+        AND category = ?
+        AND rating >= ?
+        ORDER BY distance
+        LIMIT 100
+    """, lon, lat, lon, lat, radius * 1000, category, minRating)
+
+    return results
+```
+
+TRADE-OFFS:
+✅ Most accurate (handles Earth curvature)
+✅ Built into PostgreSQL
+✅ Rich spatial functions (ST_Within, ST_Intersects, etc.)
+❌ Vendor lock-in (PostgreSQL only)
+❌ Harder to shard
+
+OPTION 5: ElasticSearch ⭐ BEST FOR YELP (Full-text + Geo)
+```
+// ElasticSearch combines full-text search + geospatial + aggregations
+
+// Index creation
+PUT /businesses
+{
+  "mappings": {
+    "properties": {
+      "business_id": {"type": "keyword"},
+      "name": {"type": "text"},
+      "category": {"type": "keyword"},
+      "location": {"type": "geo_point"},
+      "rating": {"type": "float"},
+      "price_level": {"type": "integer"},
+      "reviews_count": {"type": "integer"},
+      "amenities": {"type": "keyword"}
+    }
+  }
+}
+
+// Search with full-text + geo + filters + aggregations
+function searchBusinesses(lat, lon, radius, searchText, category, minRating):
+    query = {
+        "query": {
+            "bool": {
+                "must": [
+                    {
+                        "multi_match": {
+                            "query": searchText,  // "pizza" or "italian restaurant"
+                            "fields": ["name^3", "category^2", "description"],
+                            "fuzziness": "AUTO"  // Handle typos
+                        }
+                    }
+                ],
+                "filter": [
+                    {
+                        "geo_distance": {
+                            "distance": f"{radius}km",
+                            "location": {"lat": lat, "lon": lon}
+                        }
+                    },
+                    {
+                        "term": {"category": category}
+                    },
+                    {
+                        "range": {"rating": {"gte": minRating}}
+                    }
+                ]
+            }
+        },
+        "sort": [
+            {"_score": {"order": "desc"}},  // Relevance first
+            {"_geo_distance": {
+                "location": {"lat": lat, "lon": lon},
+                "order": "asc"
+            }}
+        ],
+        "aggs": {
+            "price_levels": {
+                "terms": {"field": "price_level"}  // Count by price ($, $$, $$$)
+            },
+            "avg_rating": {
+                "avg": {"field": "rating"}
+            }
+        },
+        "size": 100
+    }
+
+    results = elasticsearch.search(index="businesses", body=query)
+    return {
+        "businesses": results["hits"]["hits"],
+        "aggregations": results["aggregations"]
+    }
+```
+
+ELASTICSEARCH INTERNALS ⭐ CRITICAL INTERVIEW KNOWLEDGE
+```
+// ElasticSearch uses Geohash + BKD Tree internally!
+
+WHEN YOU INDEX A BUSINESS:
+{
+  "location": {"lat": 37.7749, "lon": -122.4194}
+}
+
+ELASTICSEARCH DOES THIS:
+1. Encode to Geohash: "9q8yy9q8yy9q" (precision 12)
+2. Store in BKD Tree (Block KD-Tree):
+   - Like QuadTree but optimized for disk storage
+   - Used by Lucene (ElasticSearch's underlying engine)
+   - Supports efficient range queries
+
+3. Also stores in inverted index for full-text search:
+   - "pizza" → [business_1, business_5, business_10]
+   - "italian" → [business_1, business_3, business_7]
+
+WHEN YOU QUERY:
+geo_distance: 5km from (37.7749, -122.4194)
+
+ELASTICSEARCH DOES THIS:
+1. Calculate geohash cells covering 5km radius
+   - Center: "9q8yy9"
+   - Neighbors: "9q8yy8", "9q8yyb", "9q8yyc", etc.
+
+2. Query BKD Tree for all points in those cells
+   - BKD Tree returns candidate businesses
+
+3. Filter by exact distance:
+   - Use Haversine formula to calculate exact distance
+   - Keep only businesses within 5km
+
+4. Combine with full-text search:
+   - Intersect geo results with text search results
+   - Rank by relevance score + distance
+
+5. Return sorted results
+
+WHY BKD TREE INSTEAD OF QUADTREE?
+- QuadTree: In-memory, good for small datasets
+- BKD Tree: Disk-based, good for large datasets (100M+ businesses)
+- BKD Tree is optimized for Lucene's segment-based storage
+```
+
+INTERVIEWER: "How does ElasticSearch do geospatial indexing?"
+
+YOU SHOULD SAY:
+"ElasticSearch uses Geohash encoding combined with a BKD Tree (Block KD-Tree).
+When you index a geo_point:
+1. It encodes lat/lon to Geohash (e.g., '9q8yy9q8yy9q')
+2. Stores in BKD Tree (like QuadTree but optimized for disk)
+3. On query, it calculates which geohash cells cover the search radius
+4. Queries BKD Tree for candidate points
+5. Filters by exact distance using Haversine formula
+
+So ElasticSearch is essentially Geohash + BKD Tree + Full-text search!
+The advantage is you get geospatial + text search in one query, but the
+trade-off is it's slower than raw Geohash in PostgreSQL or Redis."
+
+TRADE-OFFS:
+✅ Full-text search: "best pizza near me" (not possible with Geohash/PostGIS)
+✅ Fuzzy matching: Handles typos ("piza" → "pizza")
+✅ Relevance scoring: Rank by text relevance + distance
+✅ Aggregations: Show facets (50 restaurants with $$, avg rating 4.2)
+✅ Autocomplete: Suggest as you type
+✅ Scalable: Horizontal scaling with shards
+✅ Managed Geohash: Don't implement yourself
+❌ Eventually consistent: ~1-2s delay for new businesses
+❌ Complex setup: Requires ElasticSearch cluster
+❌ Higher cost: ~$500/month for 100M businesses
+❌ Slower than raw Geohash: Extra overhead from Lucene/BKD Tree
+
+================================================================================
+WHY ELASTICSEARCH IS PERFECT FOR YELP ⭐ CRITICAL INTERVIEW ANSWER
+================================================================================
+
+INTERVIEWER: "Why ElasticSearch for Yelp but not for Airbnb bookings?"
+
+YOU SHOULD SAY:
+
+"Excellent question! The key difference is CONSISTENCY REQUIREMENTS:
+
+1. YELP USE CASE (Search-Heavy, Eventual Consistency OK):
+   ✅ Users search for 'best pizza near me' (full-text search needed)
+   ✅ 1-2 second delay for new businesses is acceptable
+   ✅ No transactions (just reading business data)
+   ✅ Need aggregations (show '50 restaurants with $$')
+   ✅ Need autocomplete (suggest as you type)
+   → ElasticSearch is PERFECT for this!
+
+2. AIRBNB BOOKINGS (Transactional, Strong Consistency Required):
+   ❌ Can't have 1-2 second delay (double-booking risk)
+   ❌ Need ACID transactions (prevent race conditions)
+   ❌ Need strong consistency (all users see same availability)
+   → Must use PostgreSQL for bookings!
+
+3. YELP'S ACTUAL ARCHITECTURE:
+   - PostgreSQL: Source of truth (businesses, reviews, users)
+   - ElasticSearch: Search index (synced from PostgreSQL via Kafka)
+   - Redis: Cache (popular searches, user sessions)
+   - Kafka: Stream changes from PostgreSQL → ElasticSearch
+
+4. DATA FLOW:
+   Business owner adds new restaurant
+   → PostgreSQL (immediate, ACID)
+   → Kafka (stream change)
+   → ElasticSearch (index in 1-2 seconds)
+   → Users can search for it
+
+5. WHY THIS WORKS:
+   - PostgreSQL ensures data integrity (no duplicate businesses)
+   - ElasticSearch provides fast, rich search experience
+   - 1-2 second delay is acceptable for new businesses
+   - If ElasticSearch goes down, fall back to PostgreSQL"
+
+================================================================================
+DECISION MATRIX: YELP SPECIFIC ⭐ MEMORIZE THIS
+================================================================================
+
+| Feature | PostgreSQL + Geohash | ElasticSearch | Winner |
+|---------|---------------------|---------------|---------|
+| **Full-text search** ("pizza") | ❌ No | ✅ Yes | ElasticSearch |
+| **Fuzzy matching** (typos) | ❌ No | ✅ Yes | ElasticSearch |
+| **Geospatial search** | ✅ Yes | ✅ Yes | Tie |
+| **Aggregations** (facets) | ⚠️ Slow | ✅ Fast | ElasticSearch |
+| **Autocomplete** | ❌ No | ✅ Yes | ElasticSearch |
+| **Strong consistency** | ✅ Yes | ❌ No | PostgreSQL |
+| **ACID transactions** | ✅ Yes | ❌ No | PostgreSQL |
+| **Query latency** | ~10-50ms | ~50-100ms | PostgreSQL |
+| **Setup complexity** | ✅ Simple | ❌ Complex | PostgreSQL |
+| **Cost** | ✅ Low | ❌ High | PostgreSQL |
+
+RECOMMENDATION FOR YELP: PostgreSQL + ElasticSearch + Redis ⭐ BEST
+- PostgreSQL: Primary data store (businesses, reviews, users)
+- ElasticSearch: Search index (full-text + geo + aggregations)
+- Redis: Cache popular searches (geohash as key, TTL 1 hour)
+- Kafka: Stream changes from PostgreSQL to ElasticSearch
+- This gives us: ACID + Full-text search + Speed + Aggregations
+
+================================================================================
+DEEP DIVE 2: AGGREGATION (AVERAGE RATING)
+================================================================================
+
+PROBLEM: Calculate average rating from millions of reviews
+
+NAIVE APPROACH: Calculate on-the-fly
+```
+function getAverageRating(businessId):
+    reviews = db.query("SELECT rating FROM reviews WHERE business_id=?", businessId)
+    return sum(reviews) / len(reviews)
+```
+TRADE-OFF: ❌ Slow (scan all reviews every time)
+
+OPTIMIZED APPROACH: Pre-compute ⭐
+```
+// Store aggregated data in business table
+CREATE TABLE businesses (
+    business_id BIGINT PRIMARY KEY,
+    name VARCHAR(255),
+    lat DECIMAL(9,6),
+    lon DECIMAL(9,6),
+    geohash VARCHAR(12),
+    rating_sum INT,
+    rating_count INT,
+    avg_rating DECIMAL(3,2),  -- Pre-computed
+    INDEX idx_geohash (geohash)
+);
+
+// Update on new review
+function addReview(businessId, rating):
+    db.insert("INSERT INTO reviews (business_id, rating) VALUES (?, ?)", businessId, rating)
+    
+    // Update aggregated data
+    db.update("UPDATE businesses SET rating_sum = rating_sum + ?, rating_count = rating_count + 1, avg_rating = (rating_sum + ?) / (rating_count + 1) WHERE business_id=?",
+              rating, rating, businessId)
+```
+
+TRADE-OFF:
+- ✅ Fast reads (no aggregation needed)
+- ❌ Slower writes (update aggregated data)
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE businesses (
+    business_id BIGINT PRIMARY KEY,
+    name VARCHAR(255),
+    category VARCHAR(50),
+    lat DECIMAL(9,6),
+    lon DECIMAL(9,6),
+    geohash VARCHAR(12),
+    price_range INT,  -- 1-4 ($-$$$$)
+    avg_rating DECIMAL(3,2),
+    review_count INT,
+    INDEX idx_geohash (geohash),
+    INDEX idx_category (category),
+    INDEX idx_rating (avg_rating)
+);
+
+CREATE TABLE reviews (
+    review_id BIGINT PRIMARY KEY,
+    business_id BIGINT,
+    user_id BIGINT,
+    rating INT,  -- 1-5
+    text TEXT,
+    created_at TIMESTAMP,
+    INDEX idx_business (business_id),
+    INDEX idx_user (user_id)
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEARCH BUSINESSES
+```
+GET /api/businesses/search?lat=37.7749&lng=-122.4194&radius=5&category=restaurant&min_rating=4&price=2
+
+Response (200 OK):
+{
+  "businesses": [
+    {
+      "business_id": "biz_123",
+      "name": "The French Laundry",
+      "category": "restaurant",
+      "location": {
+        "lat": 37.7750,
+        "lng": -122.4195,
+        "address": "123 Main St, San Francisco, CA"
+      },
+      "distance_km": 0.5,
+      "rating": 4.8,
+      "review_count": 1250,
+      "price_range": 4,  // $$$$
+      "photo": "https://cdn.yelp.com/biz_123_thumb.jpg"
+    },
+    ...
+  ],
+  "total": 150
+}
+```
+
+2. GET BUSINESS DETAILS
+```
+GET /api/businesses/biz_123
+
+Response (200 OK):
+{
+  "business_id": "biz_123",
+  "name": "The French Laundry",
+  "category": "restaurant",
+  "location": {
+    "lat": 37.7750,
+    "lng": -122.4195,
+    "address": "123 Main St, San Francisco, CA"
+  },
+  "rating": 4.8,
+  "review_count": 1250,
+  "price_range": 4,
+  "hours": {
+    "monday": "11:00-22:00",
+    "tuesday": "11:00-22:00",
+    "wednesday": "closed"
+  },
+  "phone": "+1-415-123-4567",
+  "website": "https://frenchlaundry.com",
+  "photos": [
+    "https://cdn.yelp.com/biz_123_1.jpg",
+    "https://cdn.yelp.com/biz_123_2.jpg"
+  ]
+}
+```
+
+3. ADD BUSINESS
+```
+POST /api/businesses
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "name": "New Restaurant",
+  "category": "restaurant",
+  "location": {
+    "lat": 37.7750,
+    "lng": -122.4195,
+    "address": "456 Market St, San Francisco, CA"
+  },
+  "price_range": 2,
+  "phone": "+1-415-123-4567"
+}
+
+Response (201 Created):
+{
+  "business_id": "biz_456",
+  "name": "New Restaurant",
+  "created_at": "2024-01-01T00:00:00Z"
+}
+```
+
+4. ADD REVIEW
+```
+POST /api/businesses/biz_123/reviews
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "rating": 5,
+  "text": "Amazing food! Best restaurant in SF.",
+  "photos": [
+    "https://cdn.yelp.com/review_photo_1.jpg"
+  ]
+}
+
+Response (201 Created):
+{
+  "review_id": "review_789",
+  "business_id": "biz_123",
+  "rating": 5,
+  "created_at": "2024-01-01T00:00:00Z"
+}
+```
+
+5. GET REVIEWS
+```
+GET /api/businesses/biz_123/reviews?limit=20&sort=recent
+
+Response (200 OK):
+{
+  "reviews": [
+    {
+      "review_id": "review_789",
+      "user": {
+        "user_id": "user_456",
+        "name": "John Doe",
+        "avatar": "https://cdn.yelp.com/user_456.jpg"
+      },
+      "rating": 5,
+      "text": "Amazing food! Best restaurant in SF.",
+      "photos": ["https://cdn.yelp.com/review_photo_1.jpg"],
+      "created_at": "2024-01-01T00:00:00Z",
+      "helpful_count": 25
+    },
+    ...
+  ],
+  "total": 1250
+}
+```
+
+6. UPVOTE REVIEW
+```
+POST /api/reviews/review_789/helpful
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "review_id": "review_789",
+  "helpful_count": 26
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - Business/review created
+204 No Content      - Review deleted
+400 Bad Request     - Invalid coordinates
+401 Unauthorized    - Invalid/missing JWT
+404 Not Found       - Business not found
+409 Conflict        - Business already exists
+
+================================================================================
+ELASTICSEARCH QUERY (Geospatial Search)
+================================================================================
+
+```json
+POST /businesses/_search
+{
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "match": {
+            "category": "restaurant"
+          }
+        }
+      ],
+      "filter": [
+        {
+          "geo_distance": {
+            "distance": "5km",
+            "location": {
+              "lat": 37.7749,
+              "lon": -122.4194
+            }
+          }
+        },
+        {
+          "range": {
+            "avg_rating": {
+              "gte": 4.0
+            }
+          }
+        },
+        {
+          "term": {
+            "price_range": 2
+          }
+        }
+      ]
+    }
+  },
+  "sort": [
+    {
+      "_geo_distance": {
+        "location": {
+          "lat": 37.7749,
+          "lon": -122.4194
+        },
+        "order": "asc",
+        "unit": "km"
+      }
+    }
+  ],
+  "size": 20
+}
+```
+
+RESPONSE:
+```json
+{
+  "hits": {
+    "total": 150,
+    "hits": [
+      {
+        "_source": {
+          "business_id": "biz_123",
+          "name": "The French Laundry",
+          "category": "restaurant",
+          "location": {
+            "lat": 37.7750,
+            "lon": -122.4195
+          },
+          "avg_rating": 4.8,
+          "price_range": 2
+        },
+        "sort": [0.5]  // distance in km
+      },
+      ...
+    ]
+  }
+}
+```
+
+================================================================================
+GEOHASH IMPLEMENTATION
+================================================================================
+
+```python
+import geohash2
+
+# Encode lat/lng to geohash
+def encode_location(lat, lng, precision=6):
+    return geohash2.encode(lat, lng, precision)
+
+# Example
+geohash = encode_location(37.7749, -122.4194, precision=6)
+# Output: "9q8yy9"
+
+# Get neighboring geohashes
+def get_neighbors(geohash):
+    neighbors = [
+        geohash,  # center
+        geohash2.neighbors(geohash)['n'],   # north
+        geohash2.neighbors(geohash)['s'],   # south
+        geohash2.neighbors(geohash)['e'],   # east
+        geohash2.neighbors(geohash)['w'],   # west
+        geohash2.neighbors(geohash)['ne'],  # northeast
+        geohash2.neighbors(geohash)['nw'],  # northwest
+        geohash2.neighbors(geohash)['se'],  # southeast
+        geohash2.neighbors(geohash)['sw']   # southwest
+    ]
+    return neighbors
+
+# Search businesses
+def search_businesses(lat, lng, radius_km):
+    # Get geohash and neighbors
+    center_hash = encode_location(lat, lng, precision=6)
+    neighbors = get_neighbors(center_hash)
+
+    # Query database
+    businesses = db.query("""
+        SELECT * FROM businesses
+        WHERE geohash IN (?)
+    """, neighbors)
+
+    # Filter by exact distance
+    results = []
+    for business in businesses:
+        distance = haversine_distance(lat, lng, business.lat, business.lng)
+        if distance <= radius_km:
+            results.append({
+                "business": business,
+                "distance_km": distance
+            })
+
+    # Sort by distance
+    results.sort(key=lambda x: x["distance_km"])
+    return results
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: GET /api/businesses/search, GET /api/businesses/:id, POST /api/businesses,
+   POST /api/businesses/:id/reviews, GET /api/businesses/:id/reviews
+
+Q2: How do you implement geospatial search?
+A: Use ElasticSearch geo_distance query or geohash indexing in PostgreSQL
+
+Q3: What is geohash?
+A: Encode lat/lng into string, nearby locations have similar prefixes,
+   enables efficient indexing and range queries
+
+Q4: How do you calculate average rating efficiently?
+A: Pre-compute and store in business table, update on new review
+
+Q5: What database for geospatial queries?
+A: ElasticSearch (best), PostgreSQL with PostGIS, or MongoDB
+
+Q6: How do you handle 10K searches/sec?
+A: Cache popular searches in Redis, use ElasticSearch replicas, CDN for static data
+
+Q7: What's the precision of geohash?
+A: Precision 6 = ~1.2 km grid, precision 7 = ~150 m grid
+
+Q8: How do you sort results?
+A: Sort by distance (default), rating, or review count
+
+COST: ~$50K/month for 100M businesses, 1.2K searches/sec
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

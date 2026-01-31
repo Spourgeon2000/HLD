@@ -1,0 +1,275 @@
+================================================================================
+NOTIFICATION SYSTEM - HIGH LEVEL DESIGN
+================================================================================
+(Critical for Uber, Google, Meta, Amazon interviews)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements
+4-6 min   | Non-Functional Requirements
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Database Schema & Message Queue Design
+35-40 min | API Design
+40-50 min | Delivery Guarantees & Rate Limiting
+50-60 min | Deep Dives (Priority, Retry, Deduplication)
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. NOTIFICATION TYPES
+   - Push notifications (mobile: iOS, Android)
+   - Email notifications
+   - SMS notifications
+   - In-app notifications
+   - WebSocket (real-time web notifications)
+
+2. NOTIFICATION TRIGGERS
+   - User actions (new message, friend request, comment)
+   - System events (payment success, order shipped)
+   - Scheduled notifications (reminders, promotions)
+   - Batch notifications (daily digest)
+
+3. USER PREFERENCES
+   - Users can enable/disable notification types
+   - Users can set quiet hours (no notifications 10pm-8am)
+   - Users can choose notification channels per event type
+
+4. PRIORITY LEVELS
+   - CRITICAL: Immediate delivery (security alerts)
+   - HIGH: Deliver within 1 minute (messages)
+   - MEDIUM: Deliver within 5 minutes (likes, comments)
+   - LOW: Deliver within 1 hour (promotions)
+
+5. DELIVERY GUARANTEES
+   - At-least-once delivery (no notification lost)
+   - Deduplication (no duplicate notifications)
+   - Retry logic for failures
+
+6. RATE LIMITING
+   - Max 100 notifications per user per hour
+   - Prevent spam and notification fatigue
+
+7. ANALYTICS
+   - Track delivery rate, open rate, click-through rate
+   - A/B testing for notification content
+
+8. TEMPLATES
+   - Support notification templates with variables
+   - Multi-language support
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+1. AVAILABILITY: 99.99% uptime
+2. LATENCY: Critical notifications <1s, High priority <1min
+3. THROUGHPUT: 10 million notifications/sec
+4. SCALABILITY: Support 1 billion users
+5. DURABILITY: 99.999% (no notification lost)
+6. CONSISTENCY: Eventually consistent
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+                    ┌──────────────────────────────────┐
+                    │   Notification Trigger Sources   │
+                    │  (User Service, Payment Service, │
+                    │   Order Service, etc.)           │
+                    └────────────────┬─────────────────┘
+                                     │
+                                     ▼
+                         ┌───────────────────────┐
+                         │  Notification API     │
+                         │  (REST/gRPC)          │
+                         └───────────┬───────────┘
+                                     │
+                                     ▼
+                         ┌───────────────────────┐
+                         │  Validation Service   │
+                         │  - Check user prefs   │
+                         │  - Rate limiting      │
+                         │  - Deduplication      │
+                         └───────────┬───────────┘
+                                     │
+                                     ▼
+                         ┌───────────────────────┐
+                         │   Kafka (Partitioned  │
+                         │   by priority)        │
+                         └───────────┬───────────┘
+                                     │
+        ┌────────────────────────────┼────────────────────────────┐
+        │                            │                            │
+        ▼                            ▼                            ▼
+┌───────────────┐          ┌───────────────┐          ┌───────────────┐
+│ Push Notif    │          │ Email         │          │ SMS           │
+│ Worker        │          │ Worker        │          │ Worker        │
+└───────┬───────┘          └───────┬───────┘          └───────┬───────┘
+        │                          │                          │
+        ▼                          ▼                          ▼
+┌───────────────┐          ┌───────────────┐          ┌───────────────┐
+│ FCM/APNS      │          │ SendGrid/SES  │          │ Twilio/SNS    │
+│ (3rd party)   │          │ (3rd party)   │          │ (3rd party)   │
+└───────────────┘          └───────────────┘          └───────────────┘
+
+
+        ┌──────────────────────────────────────────┐
+        │  Supporting Components                   │
+        ├──────────────────────────────────────────┤
+        │  • NotificationDB (Cassandra)            │
+        │    - Stores notification history         │
+        │  • Redis (Rate limiting, Deduplication)  │
+        │  • UserPrefsDB (PostgreSQL)              │
+        │    - User notification preferences       │
+        │  • Template Service                      │
+        │    - Notification templates              │
+        │  • Analytics Service (BigQuery)          │
+        │    - Delivery metrics, open rates        │
+        │  • Retry Queue (SQS/Kafka)               │
+        │    - Failed notifications                │
+        └──────────────────────────────────────────┘
+
+
+================================================================================
+CORE SERVICES
+================================================================================
+
+1. NOTIFICATION API
+   - Receives notification requests from upstream services
+   - Validates request (required fields, valid user_id)
+   - Returns 202 Accepted (async processing)
+   - APIs:
+     * POST /api/v1/notification/send
+     * POST /api/v1/notification/send-batch
+
+2. VALIDATION SERVICE
+   - Checks user preferences (is notification type enabled?)
+   - Checks quiet hours (is current time in quiet hours?)
+   - Rate limiting (has user exceeded limit?)
+   - Deduplication (has same notification been sent recently?)
+   - If all checks pass, publish to Kafka
+
+3. PUSH NOTIFICATION WORKER
+   - Consumes from Kafka topic: notifications-push
+   - Fetches device tokens from UserDeviceDB
+   - Sends to FCM (Android) or APNS (iOS)
+   - Handles failures (retry with exponential backoff)
+   - Updates delivery status in NotificationDB
+
+4. EMAIL WORKER
+   - Consumes from Kafka topic: notifications-email
+   - Renders email template with variables
+   - Sends via SendGrid/AWS SES
+   - Tracks delivery status (sent, bounced, opened)
+
+5. SMS WORKER
+   - Consumes from Kafka topic: notifications-sms
+   - Sends via Twilio/AWS SNS
+   - Handles failures (retry up to 3 times)
+
+6. TEMPLATE SERVICE
+   - Stores notification templates
+   - Supports variables: "Hi {{user_name}}, you have a new message from {{sender_name}}"
+   - Multi-language support
+   - APIs:
+     * GET /template/{template_id}
+     * POST /template/render
+
+7. ANALYTICS SERVICE
+   - Tracks notification metrics
+   - Delivery rate = (delivered / sent) × 100%
+   - Open rate = (opened / delivered) × 100%
+   - Click-through rate = (clicked / delivered) × 100%
+   - Stores in BigQuery for analysis
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+1. NOTIFICATIONDB (Cassandra - write-heavy, time-series)
+   Table: notifications
+   - user_id (UUID, partition key)
+   - notification_id (UUID, clustering key, time-based)
+   - type (ENUM: PUSH, EMAIL, SMS, IN_APP)
+   - priority (ENUM: CRITICAL, HIGH, MEDIUM, LOW)
+   - title (TEXT)
+   - body (TEXT)
+   - status (ENUM: PENDING, SENT, DELIVERED, FAILED, OPENED, CLICKED)
+   - created_at (TIMESTAMP)
+   - sent_at (TIMESTAMP)
+   - delivered_at (TIMESTAMP)
+   - retry_count (INT)
+
+2. USERPREFSDB (PostgreSQL)
+   Table: user_preferences
+   - user_id (UUID, PK)
+   - push_enabled (BOOLEAN)
+   - email_enabled (BOOLEAN)
+   - sms_enabled (BOOLEAN)
+   - quiet_hours_start (TIME) - e.g., 22:00
+   - quiet_hours_end (TIME) - e.g., 08:00
+   - event_preferences (JSONB) - {"new_message": ["push", "email"], "friend_request": ["push"]}
+
+3. USERDEVICEDB (PostgreSQL)
+   Table: user_devices
+   - device_id (UUID, PK)
+   - user_id (UUID, FK)
+   - device_type (ENUM: IOS, ANDROID, WEB)
+   - device_token (TEXT) - FCM/APNS token
+   - is_active (BOOLEAN)
+   - last_active_at (TIMESTAMP)
+
+4. REDIS (for rate limiting and deduplication)
+   Rate Limiting:
+   - Key: rate_limit:{user_id}:{hour}
+   - Value: count (incremented on each notification)
+   - TTL: 1 hour
+
+   Deduplication:
+   - Key: dedup:{user_id}:{event_type}:{entity_id}
+   - Value: notification_id
+   - TTL: 24 hours
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEND NOTIFICATION
+POST /api/notifications
+{"user_id": "user_123", "type": "push", "title": "New message", "body": "You have a new message"}
+Response (202): {"notification_id": "notif_123", "status": "queued"}
+
+2. GET NOTIFICATION STATUS
+GET /api/notifications/notif_123
+Response (200): {"notification_id": "notif_123", "status": "delivered", "delivered_at": "2024-01-01T10:00:00Z"}
+
+3. REGISTER DEVICE
+POST /api/devices
+{"user_id": "user_123", "device_token": "fcm_token_abc", "platform": "ios"}
+Response (201): {"device_id": "device_456"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 202 Accepted (queued), 429 Too Many Requests (rate limit)
+
+INTERVIEW Q&A:
+Q: How do you send push notifications?
+A: Use FCM (Firebase Cloud Messaging) for Android, APNS (Apple Push Notification Service) for iOS
+
+Q: How do you handle rate limiting?
+A: Redis counter per user per hour, reject if exceeds limit (e.g., 100/hour)
+
+Q: What API endpoints?
+A: POST /api/notifications, GET /api/notifications/:id, POST /api/devices
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+

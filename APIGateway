@@ -1,0 +1,321 @@
+================================================================================
+API GATEWAY - CENTRALIZED API MANAGEMENT
+================================================================================
+🟢 LEVEL 1 - EASY (Routing, authentication, rate limiting, logging)
+
+PROBLEM: Build API gateway like AWS API Gateway/Kong
+- Single entry point for all microservices
+- Authentication, authorization
+- Rate limiting
+- Request/response transformation
+- Handle 100K requests/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. ROUTING ⭐ CORE
+   - Route requests to appropriate microservice
+   - Path-based routing (/users/* → User Service)
+   - Load balancing across service instances
+
+2. AUTHENTICATION & AUTHORIZATION
+   - Verify JWT tokens
+   - API key validation
+   - OAuth 2.0 support
+
+3. RATE LIMITING
+   - Limit requests per user/IP
+   - Different limits for different tiers
+
+4. REQUEST/RESPONSE TRANSFORMATION
+   - Add headers (correlation ID, timestamp)
+   - Transform request/response format
+
+5. MONITORING & LOGGING
+   - Log all requests
+   - Track latency, error rates
+   - Distributed tracing
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 100K requests/sec
+   - Horizontal scaling (stateless)
+   - Auto-scaling based on CPU/memory
+
+2. AVAILABILITY
+   - 99.99% uptime (52 minutes downtime/year)
+   - Multi-AZ deployment
+   - Health checks and auto-recovery
+
+3. LATENCY
+   - API Gateway overhead: <10ms (p95)
+   - Total request: <200ms (p95)
+
+4. SECURITY
+   - HTTPS/TLS 1.3
+   - JWT validation
+   - API key rotation
+   - DDoS protection
+   - Rate limiting per user/IP
+
+5. RELIABILITY
+   - Circuit breaker for downstream services
+   - Retry with exponential backoff
+   - Request timeout: 30s
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Clients     │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   API Gateway          │
+              │   (Authentication,     │
+              │    Rate Limiting,      │
+              │    Routing)            │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ User Service  │  │ Order Service │  │ Payment       │  │ Product       │
+│               │  │               │  │ Service       │  │ Service       │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+```python
+class APIGateway:
+    def __init__(self):
+        self.routes = {
+            "/users": "http://user-service:8080",
+            "/orders": "http://order-service:8080",
+            "/payments": "http://payment-service:8080",
+            "/products": "http://product-service:8080"
+        }
+        self.rateLimiter = RateLimiter()
+        self.authenticator = Authenticator()
+    
+    def handleRequest(self, request):
+        # 1. Authentication
+        if not self.authenticator.verify(request.headers.get("Authorization")):
+            return {"error": "Unauthorized"}, 401
+        
+        # 2. Rate limiting
+        userId = self.authenticator.getUserId(request.headers.get("Authorization"))
+        if not self.rateLimiter.allowRequest(userId):
+            return {"error": "Rate limit exceeded"}, 429
+        
+        # 3. Routing
+        service = self.getService(request.path)
+        if not service:
+            return {"error": "Not found"}, 404
+        
+        # 4. Add headers
+        request.headers["X-Correlation-ID"] = generateId()
+        request.headers["X-Timestamp"] = now()
+        
+        # 5. Forward request
+        response = http.post(f"{service}{request.path}", 
+                            headers=request.headers,
+                            data=request.body)
+        
+        # 6. Log request
+        self.logRequest(request, response)
+        
+        return response
+    
+    def getService(self, path):
+        for route, service in self.routes.items():
+            if path.startswith(route):
+                return service
+        return None
+    
+    def logRequest(self, request, response):
+        log.info({
+            "path": request.path,
+            "method": request.method,
+            "status": response.status,
+            "latency": response.latency,
+            "user_id": self.authenticator.getUserId(request.headers.get("Authorization"))
+        })
+
+# Usage
+gateway = APIGateway()
+
+@app.route("/*")
+def proxy(request):
+    return gateway.handleRequest(request)
+```
+
+================================================================================
+AUTHENTICATION
+================================================================================
+
+JWT TOKEN VERIFICATION:
+```python
+class Authenticator:
+    def __init__(self, secretKey):
+        self.secretKey = secretKey
+    
+    def verify(self, authHeader):
+        if not authHeader or not authHeader.startswith("Bearer "):
+            return False
+        
+        token = authHeader.replace("Bearer ", "")
+        
+        try:
+            # Verify JWT signature
+            payload = jwt.decode(token, self.secretKey, algorithms=["HS256"])
+            
+            # Check expiration
+            if payload["exp"] < time.time():
+                return False
+            
+            return True
+        except:
+            return False
+    
+    def getUserId(self, authHeader):
+        token = authHeader.replace("Bearer ", "")
+        payload = jwt.decode(token, self.secretKey, algorithms=["HS256"])
+        return payload["user_id"]
+```
+
+================================================================================
+RATE LIMITING
+================================================================================
+
+SLIDING WINDOW COUNTER:
+```python
+class RateLimiter:
+    def __init__(self, redis, limit=100, window=60):
+        self.redis = redis
+        self.limit = limit
+        self.window = window
+    
+    def allowRequest(self, userId):
+        now = time.time()
+        currentWindow = int(now / self.window)
+        previousWindow = currentWindow - 1
+        
+        currentKey = f"rate_limit:{userId}:{currentWindow}"
+        previousKey = f"rate_limit:{userId}:{previousWindow}"
+        
+        currentCount = int(self.redis.get(currentKey) or 0)
+        previousCount = int(self.redis.get(previousKey) or 0)
+        
+        # Calculate weighted count
+        elapsed = now % self.window
+        weight = elapsed / self.window
+        estimatedCount = previousCount * (1 - weight) + currentCount
+        
+        if estimatedCount < self.limit:
+            self.redis.incr(currentKey)
+            self.redis.expire(currentKey, self.window * 2)
+            return True
+        else:
+            return False
+```
+
+================================================================================
+REQUEST TRANSFORMATION
+================================================================================
+
+```python
+class RequestTransformer:
+    def transform(self, request):
+        # Add correlation ID
+        request.headers["X-Correlation-ID"] = str(uuid.uuid4())
+        
+        # Add timestamp
+        request.headers["X-Timestamp"] = str(int(time.time()))
+        
+        # Add client IP
+        request.headers["X-Client-IP"] = request.remote_addr
+        
+        # Transform body (e.g., XML to JSON)
+        if request.headers.get("Content-Type") == "application/xml":
+            request.body = xmlToJson(request.body)
+            request.headers["Content-Type"] = "application/json"
+        
+        return request
+```
+
+================================================================================
+MONITORING & LOGGING
+================================================================================
+
+```python
+class Monitor:
+    def __init__(self):
+        self.metrics = {}
+    
+    def recordRequest(self, path, method, status, latency):
+        key = f"{method}:{path}"
+        
+        if key not in self.metrics:
+            self.metrics[key] = {
+                "count": 0,
+                "errors": 0,
+                "total_latency": 0
+            }
+        
+        self.metrics[key]["count"] += 1
+        self.metrics[key]["total_latency"] += latency
+        
+        if status >= 400:
+            self.metrics[key]["errors"] += 1
+    
+    def getMetrics(self):
+        result = {}
+        for key, data in self.metrics.items():
+            result[key] = {
+                "count": data["count"],
+                "error_rate": data["errors"] / data["count"],
+                "avg_latency": data["total_latency"] / data["count"]
+            }
+        return result
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+GATEWAY ROUTES (Proxy to microservices):
+GET /users/* → User Service
+GET /orders/* → Order Service
+POST /payments/* → Payment Service
+
+HTTP HEADERS:
+Request: Authorization: Bearer <JWT>, X-API-Key: <key>
+Response: X-Correlation-ID: <uuid>, X-Response-Time: 45ms
+
+HTTP STATUS CODES:
+200 OK, 401 Unauthorized, 403 Forbidden, 404 Not Found, 429 Rate Limit, 502 Bad Gateway
+
+INTERVIEW Q&A:
+Q: What does API Gateway do?
+A: Routing, authentication, rate limiting, request transformation, logging
+
+Q: How do you implement rate limiting?
+A: Sliding window counter in Redis, track requests per user/IP
+
+Q: What headers does gateway add?
+A: X-Correlation-ID (tracing), X-Timestamp, X-Client-IP
+
+COST: ~$10K/month for 100K requests/sec
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

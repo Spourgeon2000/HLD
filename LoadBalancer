@@ -1,0 +1,523 @@
+================================================================================
+LOAD BALANCER - TRAFFIC DISTRIBUTION SYSTEM
+================================================================================
+🟢 LEVEL 1 - EASY (Distribute traffic, health checks, algorithms)
+
+PROBLEM: Distribute incoming traffic across multiple servers
+- Handle 100K requests/sec
+- Health checks (remove unhealthy servers)
+- Multiple algorithms (round-robin, least connections, IP hash)
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. TRAFFIC DISTRIBUTION ⭐ CORE
+   - Distribute requests across backend servers
+   - Support multiple algorithms
+   - Handle server failures gracefully
+
+2. HEALTH CHECKS
+   - Ping servers every 10 seconds
+   - Remove unhealthy servers from pool
+   - Add back when healthy
+
+3. SESSION PERSISTENCE
+   - Sticky sessions (same user → same server)
+   - IP hash or cookie-based
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 100K requests/sec
+   - Support 1000+ backend servers
+   - Horizontal scaling (multiple load balancers)
+
+2. AVAILABILITY
+   - 99.99% uptime
+   - Active-passive failover (VRRP)
+   - Health checks every 10s
+
+3. LATENCY
+   - Load balancer overhead: <1ms (p95)
+   - Health check: <100ms
+
+4. THROUGHPUT
+   - 10 Gbps network throughput
+   - Minimal CPU overhead
+
+5. RELIABILITY
+   - Automatic failover on server failure
+   - Graceful degradation (remove unhealthy servers)
+
+6. OBSERVABILITY
+   - Track request distribution
+   - Monitor server health
+   - Alert on failures
+
+================================================================================
+ALGORITHMS
+================================================================================
+
+ALGORITHM 1: Round Robin ⭐ SIMPLEST
+```
+class RoundRobinLoadBalancer:
+    def __init__(self, servers):
+        self.servers = servers
+        self.current = 0
+    
+    def getNextServer(self):
+        server = self.servers[self.current]
+        self.current = (self.current + 1) % len(self.servers)
+        return server
+```
+
+TRADE-OFF:
+- ✅ Simple, fair distribution
+- ❌ Doesn't consider server load
+
+ALGORITHM 2: Least Connections
+```
+class LeastConnectionsLoadBalancer:
+    def __init__(self, servers):
+        self.servers = servers
+        self.connections = {server: 0 for server in servers}
+    
+    def getNextServer(self):
+        server = min(self.connections, key=self.connections.get)
+        self.connections[server] += 1
+        return server
+    
+    def releaseConnection(self, server):
+        self.connections[server] -= 1
+```
+
+TRADE-OFF:
+- ✅ Balances load better
+- ❌ More complex (track connections)
+
+ALGORITHM 3: Weighted Round Robin
+```
+class WeightedRoundRobinLoadBalancer:
+    def __init__(self, servers):
+        # servers = [("server1", 5), ("server2", 3), ("server3", 2)]
+        self.servers = []
+        for server, weight in servers:
+            self.servers.extend([server] * weight)
+        self.current = 0
+    
+    def getNextServer(self):
+        server = self.servers[self.current]
+        self.current = (self.current + 1) % len(self.servers)
+        return server
+```
+
+TRADE-OFF:
+- ✅ Handles different server capacities
+- ❌ Requires manual weight configuration
+
+ALGORITHM 4: IP Hash (Sticky Sessions)
+```
+class IPHashLoadBalancer:
+    def __init__(self, servers):
+        self.servers = servers
+    
+    def getNextServer(self, clientIP):
+        hash = hashCode(clientIP)
+        index = hash % len(self.servers)
+        return self.servers[index]
+```
+
+TRADE-OFF:
+- ✅ Same client → same server (session persistence)
+- ❌ Uneven distribution if clients not uniform
+
+================================================================================
+HEALTH CHECKS
+================================================================================
+
+```
+class HealthChecker:
+    def __init__(self, servers, interval=10):
+        self.servers = servers
+        self.healthyServers = set(servers)
+        self.interval = interval
+    
+    def checkHealth(self):
+        while True:
+            for server in self.servers:
+                try:
+                    response = http.get(f"{server}/health", timeout=2)
+                    if response.status == 200:
+                        self.healthyServers.add(server)
+                    else:
+                        self.healthyServers.remove(server)
+                except:
+                    self.healthyServers.remove(server)
+            
+            sleep(self.interval)
+    
+    def getHealthyServers(self):
+        return list(self.healthyServers)
+```
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Clients     │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              │   (Round Robin)        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Server 1      │  │ Server 2      │  │ Server 3      │
+│ (Healthy)     │  │ (Healthy)     │  │ (Unhealthy)   │
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+```python
+class LoadBalancer:
+    def __init__(self, servers, algorithm="round_robin"):
+        self.servers = servers
+        self.algorithm = algorithm
+        self.current = 0
+        self.healthChecker = HealthChecker(servers)
+        self.healthChecker.start()
+    
+    def handleRequest(self, request):
+        healthyServers = self.healthChecker.getHealthyServers()
+        
+        if not healthyServers:
+            return {"error": "No healthy servers"}, 503
+        
+        if self.algorithm == "round_robin":
+            server = healthyServers[self.current % len(healthyServers)]
+            self.current += 1
+        elif self.algorithm == "ip_hash":
+            hash = hashCode(request.clientIP)
+            server = healthyServers[hash % len(healthyServers)]
+        
+        # Forward request to server
+        response = http.post(f"{server}{request.path}", data=request.body)
+        return response
+
+# Usage
+lb = LoadBalancer(["http://server1:8080", "http://server2:8080", "http://server3:8080"])
+
+@app.route("/*")
+def proxy(request):
+    return lb.handleRequest(request)
+```
+
+================================================================================
+LAYER 4 VS LAYER 7 LOAD BALANCING
+================================================================================
+
+LAYER 4 (Transport Layer):
+- Routes based on IP address and port
+- Faster (no need to inspect packet content)
+- Example: AWS NLB (Network Load Balancer)
+
+LAYER 7 (Application Layer):
+- Routes based on HTTP headers, URL path, cookies
+- Slower (must inspect packet content)
+- More flexible (can route /api/* to API servers, /static/* to CDN)
+- Example: AWS ALB (Application Load Balancer), NGINX
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. HEALTH CHECK ENDPOINT (Backend Servers)
+```
+GET /health
+
+Response (200 OK):
+{
+  "status": "healthy",
+  "uptime": 86400,
+  "connections": 150,
+  "cpu_usage": 45.2,
+  "memory_usage": 60.5
+}
+
+Response (503 Service Unavailable):
+{
+  "status": "unhealthy",
+  "reason": "Database connection failed"
+}
+```
+
+2. LOAD BALANCER STATUS
+```
+GET /lb/status
+Authorization: Bearer <ADMIN_TOKEN>
+
+Response (200 OK):
+{
+  "algorithm": "round_robin",
+  "total_servers": 3,
+  "healthy_servers": 2,
+  "servers": [
+    {
+      "url": "http://server1:8080",
+      "status": "healthy",
+      "connections": 150,
+      "last_check": "2024-01-01T00:00:00Z"
+    },
+    {
+      "url": "http://server2:8080",
+      "status": "healthy",
+      "connections": 120,
+      "last_check": "2024-01-01T00:00:00Z"
+    },
+    {
+      "url": "http://server3:8080",
+      "status": "unhealthy",
+      "connections": 0,
+      "last_check": "2024-01-01T00:00:00Z",
+      "error": "Connection timeout"
+    }
+  ],
+  "total_requests": 1000000,
+  "requests_per_second": 1500
+}
+```
+
+3. ADD SERVER
+```
+POST /lb/servers
+Authorization: Bearer <ADMIN_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "url": "http://server4:8080",
+  "weight": 5
+}
+
+Response (201 Created):
+{
+  "server_id": "server_4",
+  "url": "http://server4:8080",
+  "status": "checking",
+  "added_at": "2024-01-01T00:00:00Z"
+}
+```
+
+4. REMOVE SERVER
+```
+DELETE /lb/servers/server_3
+Authorization: Bearer <ADMIN_TOKEN>
+
+Response (200 OK):
+{
+  "server_id": "server_3",
+  "status": "removed",
+  "drained_connections": 0
+}
+```
+
+5. PROXY REQUEST (Automatic)
+```
+// Client makes request to load balancer
+GET /api/users/123
+Host: loadbalancer.com
+
+// Load balancer forwards to backend server
+GET /api/users/123
+Host: server1:8080
+X-Forwarded-For: 192.168.1.100
+X-Forwarded-Proto: https
+X-Real-IP: 192.168.1.100
+
+// Backend server responds
+Response (200 OK):
+{
+  "user_id": 123,
+  "name": "John Doe"
+}
+
+// Load balancer returns response to client
+Response (200 OK):
+{
+  "user_id": 123,
+  "name": "John Doe"
+}
+```
+
+================================================================================
+HTTP HEADERS (Load Balancer)
+================================================================================
+
+REQUEST HEADERS (LB → Backend):
+```
+X-Forwarded-For: 192.168.1.100        # Original client IP
+X-Forwarded-Proto: https              # Original protocol
+X-Forwarded-Host: loadbalancer.com    # Original host
+X-Real-IP: 192.168.1.100              # Client IP
+X-Request-ID: req_abc123              # Unique request ID
+```
+
+RESPONSE HEADERS (LB → Client):
+```
+X-Served-By: server1                  # Which backend served request
+X-Response-Time: 45ms                 # Backend response time
+X-LB-Algorithm: round_robin           # Algorithm used
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Request successfully proxied
+201 Created         - Server added
+204 No Content      - Server removed
+400 Bad Request     - Invalid server URL
+401 Unauthorized    - Invalid admin token
+502 Bad Gateway     - Backend server error
+503 Service Unavailable - No healthy servers
+504 Gateway Timeout - Backend timeout
+
+================================================================================
+HEALTH CHECK IMPLEMENTATION
+================================================================================
+
+```python
+import time
+import threading
+import requests
+
+class HealthChecker:
+    def __init__(self, servers, interval=10, timeout=2):
+        self.servers = servers
+        self.interval = interval
+        self.timeout = timeout
+        self.health_status = {server: True for server in servers}
+        self.lock = threading.Lock()
+
+    def start(self):
+        thread = threading.Thread(target=self._check_loop, daemon=True)
+        thread.start()
+
+    def _check_loop(self):
+        while True:
+            for server in self.servers:
+                self._check_server(server)
+            time.sleep(self.interval)
+
+    def _check_server(self, server):
+        try:
+            response = requests.get(
+                f"{server}/health",
+                timeout=self.timeout
+            )
+
+            is_healthy = response.status_code == 200
+
+            with self.lock:
+                old_status = self.health_status.get(server, False)
+                self.health_status[server] = is_healthy
+
+                # Log status change
+                if old_status != is_healthy:
+                    status = "healthy" if is_healthy else "unhealthy"
+                    print(f"Server {server} is now {status}")
+
+        except Exception as e:
+            with self.lock:
+                self.health_status[server] = False
+                print(f"Health check failed for {server}: {e}")
+
+    def get_healthy_servers(self):
+        with self.lock:
+            return [s for s, healthy in self.health_status.items() if healthy]
+```
+
+================================================================================
+STICKY SESSIONS (Session Persistence)
+================================================================================
+
+COOKIE-BASED:
+```python
+def handle_request(request):
+    # Check for existing session cookie
+    session_cookie = request.cookies.get("LB_SESSION")
+
+    if session_cookie:
+        # Extract server from cookie
+        server = decrypt(session_cookie)
+        if server in healthy_servers:
+            return proxy_to(server, request)
+
+    # No cookie or server unhealthy, select new server
+    server = select_server()
+
+    # Set cookie
+    response = proxy_to(server, request)
+    response.set_cookie("LB_SESSION", encrypt(server), max_age=3600)
+
+    return response
+```
+
+IP HASH-BASED:
+```python
+def handle_request(request):
+    client_ip = request.headers.get("X-Real-IP") or request.remote_addr
+
+    # Hash IP to select server
+    hash_value = hash(client_ip)
+    server_index = hash_value % len(healthy_servers)
+    server = healthy_servers[server_index]
+
+    return proxy_to(server, request)
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What are the load balancing algorithms?
+A: Round Robin (simplest), Least Connections (balances load), Weighted Round Robin
+   (different capacities), IP Hash (sticky sessions)
+
+Q2: How do health checks work?
+A: Ping servers every 10 seconds with GET /health, remove if unhealthy (non-200),
+   add back when healthy
+
+Q3: What's the difference between Layer 4 and Layer 7?
+A: Layer 4 routes by IP/port (faster), Layer 7 routes by HTTP headers/URL (more flexible)
+
+Q4: How do you implement sticky sessions?
+A: Cookie-based (set LB_SESSION cookie) or IP hash (hash client IP to select server)
+
+Q5: What status code if no healthy servers?
+A: 503 Service Unavailable
+
+Q6: What headers does LB add?
+A: X-Forwarded-For (client IP), X-Forwarded-Proto (protocol), X-Real-IP, X-Request-ID
+
+Q7: How do you handle server failures?
+A: Health checks remove unhealthy servers, retry on different server, return 502/503
+
+Q8: What's the timeout for health checks?
+A: 2 seconds (fail fast to avoid blocking)
+
+COST: ~$100/month for 100K requests/sec
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

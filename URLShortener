@@ -1,0 +1,249 @@
+================================================================================
+URL SHORTENER - HIGH LEVEL DESIGN
+================================================================================
+
+📋 FUNCTIONAL REQUIREMENTS
+================================================================================
+1. Generate short URL from long URL (e.g., bit.ly/abc123)
+2. Redirect short URL to original long URL
+3. Custom aliases (optional): user can choose custom short code
+4. Expiration: URLs can have TTL (time-to-live)
+5. Analytics: Track click count, referrers, geographic location
+6. Delete/Update URLs (for authenticated users)
+
+📋 NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+1. AVAILABILITY: 99.99% uptime
+2. LATENCY: Redirect <100ms, Generate <200ms
+3. THROUGHPUT: 1000 URL creations/sec, 10,000 redirects/sec
+4. SCALABILITY: Support 1 billion URLs
+5. DURABILITY: 99.999% data durability
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+                    ┌──────────────┐
+                    │   Client     │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ URL Service   │  │ Redirect      │  │ Analytics     │
+│ (Create/Del)  │  │ Service       │  │ Service       │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│  URLDB        │  │  Redis Cache  │  │  ClicksDB     │
+│ (PostgreSQL)  │  │  (short→long) │  │ (Cassandra)   │
+└───────────────┘  └───────────────┘  └───────────────┘
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+1. URLDB (PostgreSQL)
+   Table: urls
+   - id (BIGINT, PK, AUTO_INCREMENT)
+   - short_code (VARCHAR(7), UNIQUE) - e.g., "abc123"
+   - long_url (TEXT)
+   - user_id (UUID, nullable) - for authenticated users
+   - created_at (TIMESTAMP)
+   - expires_at (TIMESTAMP, nullable)
+   - click_count (BIGINT, default 0)
+
+   Indexes:
+   - UNIQUE INDEX on short_code
+   - INDEX on (user_id, created_at)
+   - INDEX on expires_at (for cleanup job)
+
+2. CLICKSDB (Cassandra - for analytics)
+   Table: clicks
+   - short_code (VARCHAR, partition key)
+   - clicked_at (TIMESTAMP, clustering key)
+   - ip_address (VARCHAR)
+   - user_agent (TEXT)
+   - referrer (TEXT)
+   - country (VARCHAR)
+
+
+================================================================================
+API DESIGN
+================================================================================
+
+1. CREATE SHORT URL
+   POST /api/v1/shorten
+   Request:
+   {
+     "long_url": "https://example.com/very/long/url",
+     "custom_alias": "mylink" (optional),
+     "expires_in_days": 30 (optional)
+   }
+   Response:
+   {
+     "short_url": "https://short.ly/abc123",
+     "short_code": "abc123",
+     "long_url": "https://example.com/very/long/url",
+     "expires_at": "2026-03-01T00:00:00Z"
+   }
+
+2. REDIRECT
+   GET /{short_code}
+   Response: HTTP 302 Redirect to long_url
+
+3. GET ANALYTICS
+   GET /api/v1/analytics/{short_code}
+   Response:
+   {
+     "short_code": "abc123",
+     "total_clicks": 1500,
+     "clicks_by_country": {"US": 800, "IN": 500, "UK": 200},
+     "clicks_by_day": [...]
+   }
+
+
+================================================================================
+SHORT CODE GENERATION ALGORITHM
+================================================================================
+
+APPROACH 1: Base62 Encoding (Recommended)
+- Use auto-increment ID from database
+- Convert ID to Base62 (a-z, A-Z, 0-9)
+- Example: ID 125 → Base62 "cb"
+- 7 characters = 62^7 = 3.5 trillion URLs
+
+APPROACH 2: Random String
+- Generate random 7-character string
+- Check if exists in database (collision check)
+- Retry if collision (rare)
+
+APPROACH 3: Hash + Truncate
+- Hash long URL using MD5/SHA256
+- Take first 7 characters
+- Check for collision, append counter if needed
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+FLOW 1: CREATE SHORT URL
+1. User sends long URL → URL Service
+2. URL Service generates short code (Base62 encoding)
+3. URL Service stores in URLDB
+4. URL Service caches in Redis (TTL: 24 hours)
+5. URL Service returns short URL
+
+FLOW 2: REDIRECT
+1. User clicks short URL → Redirect Service
+2. Redirect Service checks Redis cache
+3. If cache miss: Query URLDB
+4. Redirect Service caches result in Redis
+5. Redirect Service increments click_count (async)
+6. Redirect Service logs click to Kafka
+7. Redirect Service returns HTTP 302 redirect
+8. Analytics Service consumes from Kafka, stores in ClicksDB
+
+
+================================================================================
+CACHING STRATEGY
+================================================================================
+
+Redis Cache:
+- Key: short_code
+- Value: long_url
+- TTL: 24 hours (popular URLs stay cached)
+- Eviction: LRU (Least Recently Used)
+- Cache hit ratio: ~80% (80/20 rule)
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+Assumptions:
+- 1000 URL creations/sec
+- 10,000 redirects/sec
+- Average URL size: 500 bytes
+
+Storage:
+- URLs created/day: 1000 × 86400 = 86.4 million
+- URLs created/year: 86.4M × 365 = 31.5 billion
+- Storage/year: 31.5B × 500 bytes = 15.75 TB
+
+Traffic:
+- Read:Write ratio = 10:1 (read-heavy)
+- Redirects/day: 10K × 86400 = 864 million
+
+
+================================================================================
+DEEP DIVE TOPICS
+================================================================================
+
+1. HOW TO HANDLE CUSTOM ALIASES?
+   - Check if custom alias already exists
+   - If exists, return error "Alias already taken"
+   - Store in same table with short_code = custom_alias
+
+2. HOW TO HANDLE EXPIRATION?
+   - Scheduled job runs daily
+   - Deletes URLs where expires_at < NOW()
+   - Or use lazy deletion: Check expiration on redirect
+
+3. HOW TO SCALE WRITES?
+   - Shard database by short_code hash
+   - Use distributed ID generator (Snowflake) for unique IDs
+
+4. HOW TO PREVENT ABUSE?
+   - Rate limiting: Max 10 URL creations per IP per hour
+   - CAPTCHA for anonymous users
+   - Blacklist malicious domains
+
+5. HOW TO ENSURE UNIQUENESS?
+   - Use database UNIQUE constraint on short_code
+   - Handle collision with retry logic
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SHORTEN URL
+POST /api/shorten
+{"long_url": "https://example.com/very/long/url"}
+Response (201): {"short_url": "https://short.ly/abc123", "short_code": "abc123"}
+
+2. REDIRECT
+GET /{short_code}
+Response (301): Location: https://example.com/very/long/url
+
+3. GET ANALYTICS
+GET /api/analytics/{short_code}
+Response (200): {"clicks": 1500, "countries": {"US": 800, "UK": 700}}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 301 Moved Permanently, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you generate short codes?
+A: Base62 encoding of auto-increment ID or hash of URL
+
+Q: 301 vs 302 redirect?
+A: 301 = permanent (cached by browser), 302 = temporary (not cached, better for analytics)
+
+Q: What API endpoints?
+A: POST /api/shorten, GET /{short_code}, GET /api/analytics/{short_code}
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+

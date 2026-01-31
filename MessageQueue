@@ -1,0 +1,355 @@
+================================================================================
+MESSAGE QUEUE - ASYNC COMMUNICATION SYSTEM
+================================================================================
+🟢 LEVEL 1 - EASY (Queue, pub/sub, reliability)
+
+PROBLEM: Build message queue like RabbitMQ/SQS
+- Async communication between services
+- Decouple producers and consumers
+- Guarantee message delivery
+- Handle 10K messages/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. BASIC OPERATIONS ⭐ CORE
+   - SEND(queue, message): Add message to queue
+   - RECEIVE(queue): Get message from queue
+   - DELETE(queue, messageId): Delete message after processing
+   - ACK(queue, messageId): Acknowledge message
+
+2. RELIABILITY
+   - At-least-once delivery (message not lost)
+   - Retry failed messages
+   - Dead letter queue (DLQ) for failed messages
+
+3. ORDERING
+   - FIFO (First-In-First-Out) ordering
+   - Priority queues
+
+4. VISIBILITY TIMEOUT
+   - Hide message from other consumers while processing
+   - Return to queue if not deleted within timeout
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 10K messages/sec
+   - Support 1000+ queues
+   - Horizontal scaling (partition queues)
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Replication (3x)
+   - Multi-AZ deployment
+
+3. LATENCY
+   - Send message: <10ms (p95)
+   - Receive message: <10ms (p95)
+
+4. DURABILITY
+   - Messages persisted to disk
+   - Never lose messages (replicate to 3+ nodes)
+
+5. RELIABILITY
+   - At-least-once delivery
+   - Dead letter queue for failed messages
+   - Retry with exponential backoff
+
+6. ORDERING
+   - FIFO ordering within partition
+   - No global ordering across partitions
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Producers   │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Message Queue        │
+              │   (In-memory + Disk)   │
+              └────────────┬───────────┘
+                           │
+                           ▼
+                    ┌──────────────┐
+                    │  Consumers   │
+                    └──────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+BASIC QUEUE:
+```python
+import time
+from collections import deque
+from threading import Lock
+
+class MessageQueue:
+    def __init__(self):
+        self.queue = deque()
+        self.inFlight = {}  // messageId → (message, visibilityTimeout)
+        self.lock = Lock()
+    
+    def send(self, message):
+        messageId = generateId()
+        
+        with self.lock:
+            self.queue.append({
+                "id": messageId,
+                "body": message,
+                "timestamp": time.time(),
+                "retryCount": 0
+            })
+        
+        return messageId
+    
+    def receive(self, visibilityTimeout=30):
+        with self.lock:
+            if not self.queue:
+                return None
+            
+            message = self.queue.popleft()
+            
+            // Mark as in-flight (invisible to other consumers)
+            self.inFlight[message["id"]] = (message, time.time() + visibilityTimeout)
+            
+            return message
+    
+    def delete(self, messageId):
+        with self.lock:
+            if messageId in self.inFlight:
+                del self.inFlight[messageId]
+    
+    def checkVisibilityTimeout(self):
+        // Background thread: Return messages to queue if visibility timeout expired
+        while True:
+            with self.lock:
+                now = time.time()
+                expiredMessages = []
+                
+                for messageId, (message, timeout) in self.inFlight.items():
+                    if now > timeout:
+                        expiredMessages.append(messageId)
+                
+                for messageId in expiredMessages:
+                    message, _ = self.inFlight[messageId]
+                    message["retryCount"] += 1
+                    
+                    if message["retryCount"] < 3:
+                        // Retry
+                        self.queue.append(message)
+                    else:
+                        // Move to DLQ
+                        self.deadLetterQueue.append(message)
+                    
+                    del self.inFlight[messageId]
+            
+            time.sleep(1)
+```
+
+USAGE:
+```python
+# Producer
+queue = MessageQueue()
+queue.send({"order_id": 123, "amount": 100})
+
+# Consumer
+while True:
+    message = queue.receive(visibilityTimeout=30)
+    
+    if message:
+        try:
+            // Process message
+            processOrder(message["body"])
+            
+            // Delete message (success)
+            queue.delete(message["id"])
+        except Exception as e:
+            // Don't delete, will retry after visibility timeout
+            print(f"Error processing message: {e}")
+    
+    time.sleep(0.1)
+```
+
+================================================================================
+PERSISTENCE (DURABILITY)
+================================================================================
+
+PROBLEM: Messages lost if server crashes
+
+SOLUTION: Write-Ahead Log (WAL)
+```python
+class PersistentMessageQueue:
+    def __init__(self, walPath):
+        self.queue = deque()
+        self.wal = open(walPath, "a")
+        self.lock = Lock()
+        
+        // Replay WAL on startup
+        self.replayWAL(walPath)
+    
+    def send(self, message):
+        messageId = generateId()
+        
+        with self.lock:
+            // Write to WAL first (durability)
+            self.wal.write(f"SEND {messageId} {json.dumps(message)}\n")
+            self.wal.flush()
+            
+            // Add to in-memory queue
+            self.queue.append({"id": messageId, "body": message})
+        
+        return messageId
+    
+    def delete(self, messageId):
+        with self.lock:
+            // Write to WAL
+            self.wal.write(f"DELETE {messageId}\n")
+            self.wal.flush()
+            
+            // Remove from in-memory queue
+            if messageId in self.inFlight:
+                del self.inFlight[messageId]
+    
+    def replayWAL(self, walPath):
+        // Replay WAL on startup to recover state
+        with open(walPath, "r") as f:
+            for line in f:
+                parts = line.strip().split(" ", 2)
+                operation = parts[0]
+                messageId = parts[1]
+                
+                if operation == "SEND":
+                    message = json.loads(parts[2])
+                    self.queue.append({"id": messageId, "body": message})
+                elif operation == "DELETE":
+                    // Remove from queue
+                    self.queue = deque([m for m in self.queue if m["id"] != messageId])
+```
+
+TRADE-OFF:
+- ✅ Durable (messages not lost on crash)
+- ❌ Slower (disk I/O)
+
+================================================================================
+PUB/SUB (TOPIC-BASED)
+================================================================================
+
+```python
+class PubSubMessageQueue:
+    def __init__(self):
+        self.topics = {}  // topic → list of subscribers
+        self.lock = Lock()
+    
+    def subscribe(self, topic, subscriber):
+        with self.lock:
+            if topic not in self.topics:
+                self.topics[topic] = []
+            self.topics[topic].append(subscriber)
+    
+    def publish(self, topic, message):
+        with self.lock:
+            if topic in self.topics:
+                for subscriber in self.topics[topic]:
+                    subscriber.receive(message)
+    
+    def unsubscribe(self, topic, subscriber):
+        with self.lock:
+            if topic in self.topics:
+                self.topics[topic].remove(subscriber)
+
+# Usage
+pubsub = PubSubMessageQueue()
+
+# Subscriber 1
+class EmailService:
+    def receive(self, message):
+        sendEmail(message["email"], message["subject"])
+
+# Subscriber 2
+class SMSService:
+    def receive(self, message):
+        sendSMS(message["phone"], message["text"])
+
+# Subscribe
+pubsub.subscribe("user.registered", EmailService())
+pubsub.subscribe("user.registered", SMSService())
+
+# Publish
+pubsub.publish("user.registered", {
+    "email": "user@example.com",
+    "phone": "+1234567890",
+    "subject": "Welcome!",
+    "text": "Welcome to our service!"
+})
+```
+
+================================================================================
+DISTRIBUTED MESSAGE QUEUE
+================================================================================
+
+PROBLEM: Single server can't handle 10K messages/sec
+
+SOLUTION: Sharding (partition by queue name)
+```python
+class DistributedMessageQueue:
+    def __init__(self, nodes):
+        self.nodes = nodes  // List of queue nodes
+    
+    def getNode(self, queueName):
+        // Consistent hashing
+        hash = hashCode(queueName)
+        index = hash % len(self.nodes)
+        return self.nodes[index]
+    
+    def send(self, queueName, message):
+        node = self.getNode(queueName)
+        return node.send(message)
+    
+    def receive(self, queueName):
+        node = self.getNode(queueName)
+        return node.receive()
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEND MESSAGE
+POST /api/queues/{queue_name}/messages
+{"body": {"order_id": 123}, "delay_seconds": 0}
+Response (201): {"message_id": "msg_abc123"}
+
+2. RECEIVE MESSAGE
+GET /api/queues/{queue_name}/messages?visibility_timeout=30
+Response (200): {"message_id": "msg_abc123", "body": {...}, "receipt_handle": "handle_xyz"}
+
+3. DELETE MESSAGE
+DELETE /api/queues/{queue_name}/messages/{receipt_handle}
+Response (204)
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 204 No Content, 404 Queue Not Found
+
+INTERVIEW Q&A:
+Q: What is visibility timeout?
+A: Time message is hidden from other consumers while being processed
+
+Q: How do you guarantee at-least-once delivery?
+A: Message returns to queue if not deleted within visibility timeout
+
+Q: What is dead letter queue?
+A: Queue for messages that failed processing multiple times (after 3 retries)
+
+COST: ~$2K/month for 10K messages/sec
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

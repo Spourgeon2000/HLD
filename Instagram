@@ -1,0 +1,807 @@
+================================================================================
+INSTAGRAM - PHOTO SHARING PLATFORM
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Image processing, feed generation, graph database)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Upload, Feed, Follow)
+4-6 min   | Non-Functional Requirements (Low latency, High availability)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: Image Upload & Processing
+35-45 min | Deep Dive: Feed Generation (Fan-out)
+45-50 min | Deep Dive: Follow Graph
+50-55 min | Data Flows (Upload, Feed, Follow)
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build photo-sharing platform like Instagram
+- Users upload photos/videos
+- Users follow other users
+- Users see feed of photos from people they follow
+- Users like/comment on photos
+- Handle 500M users, 100M photos/day
+
+REAL-WORLD EXAMPLES:
+- Instagram: 2B users, 95M photos/day
+- Pinterest: 450M users
+- Snapchat: 750M users
+- TikTok: 1B users
+
+KEY CHALLENGES:
+1. IMAGE PROCESSING: Resize, compress, generate thumbnails
+2. FEED GENERATION: Show relevant photos (from followed users)
+3. SCALABILITY: 100M photos/day, 500M users
+4. LATENCY: Feed loads in <500ms
+5. STORAGE: 100M photos/day × 1 MB = 100 TB/day
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. PHOTO UPLOAD ⭐ CORE
+   - Upload photos (up to 10 MB)
+   - Add caption, location, tags
+   - Apply filters
+   - Generate thumbnails (multiple sizes)
+
+2. FEED
+   - View feed of photos from followed users
+   - Chronological order (newest first)
+   - Infinite scroll (pagination)
+   - Preload next page
+
+3. SOCIAL FEATURES
+   - Follow/unfollow users
+   - Like/unlike photos
+   - Comment on photos
+   - View user profiles
+
+4. DISCOVERY
+   - Explore page (trending photos)
+   - Search users, hashtags
+   - Recommendations (suggested users)
+
+5. NOTIFICATIONS
+   - New follower
+   - Someone liked/commented on your photo
+   - Someone mentioned you
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+1. AVAILABILITY: 99.9% uptime
+2. LATENCY: Feed loads in <500ms, Upload <2 seconds
+3. CONSISTENCY: Eventual consistency (feed can be slightly stale)
+4. SCALABILITY: 500M users, 100M photos/day
+5. DURABILITY: Never lose photos (11 nines)
+6. BANDWIDTH: Optimize image delivery (CDN, compression)
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 500M users
+- 10% active daily (50M users)
+- Each active user: 2 photos/day, 20 feed views/day
+
+TRAFFIC:
+- Photos uploaded/day: 50M users × 2 photos = 100M photos/day
+- Photos uploaded/sec: 100M / 86400 = 1.2K photos/sec
+- Feed views/day: 50M users × 20 views = 1B views/day
+- Feed views/sec: 1B / 86400 = 11.6K views/sec
+
+STORAGE:
+- Photos/day: 100M photos × 1 MB (average) = 100 TB/day
+- Photos/year: 100 TB × 365 = 36.5 PB/year
+- With 3 sizes (original, medium, thumbnail): 36.5 PB × 3 = 109.5 PB/year
+- With 3x replication: 109.5 PB × 3 = 328.5 PB/year
+
+BANDWIDTH:
+- Upload: 1.2K photos/sec × 1 MB = 1.2 GB/sec = 9.6 Gbps
+- Download (feed): 11.6K views/sec × 10 photos × 100 KB (thumbnail) = 11.6 GB/sec = 92.8 Gbps
+- With CDN (90% cache hit): 9.28 Gbps
+
+COST:
+- Storage: 328.5 PB × $23/TB/month = $7.5M/month
+- Bandwidth: 9.28 Gbps × $0.09/GB = $250K/month
+- Servers: 500 instances (c5.2xlarge) - $150K/month
+- CDN: $500K/month
+- Total: ~$8.4M/month
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+HIGH-LEVEL ARCHITECTURE:
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    │  (Web/Mobile)│
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   CDN (CloudFront)     │
+              │   (Serve images)       │
+              └────────────┬───────────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+
+
+
+COMPONENTS:
+1. CDN: Serve images (low latency, global distribution)
+2. API Service: Handle requests (upload, feed, follow)
+3. PostgreSQL: Store metadata (photos, users, follows, likes)
+4. Redis: Cache feed, user data
+5. S3: Store images (original, medium, thumbnail)
+6. Kafka: Event stream (new photo, new follow)
+7. Feed Workers: Generate feeds (fan-out on write)
+
+
+================================================================================
+DEEP DIVE 1: IMAGE UPLOAD & PROCESSING
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: User uploads 10 MB photo. How to process and serve efficiently?
+
+UPLOAD FLOW:
+1. User uploads photo (10 MB)
+2. API service receives photo
+3. Generate unique photo ID
+4. Upload original to S3
+5. Async: Generate thumbnails (3 sizes)
+6. Async: Extract metadata (EXIF, location)
+7. Store metadata in PostgreSQL
+8. Publish event to Kafka (new photo)
+9. Return photo ID to user
+
+```
+function uploadPhoto(userId, photoData, caption):
+    // Generate unique ID
+    photoId = generateId()
+
+    // Upload original to S3
+    s3.put(f"photos/{photoId}/original.jpg", photoData)
+
+    // Store metadata (async processing will update later)
+    db.insert("INSERT INTO photos (photo_id, user_id, caption, status) VALUES (?, ?, ?, 'PROCESSING')",
+              photoId, userId, caption)
+
+    // Publish event for async processing
+    kafka.publish("photo.uploaded", {photoId, userId})
+
+    return photoId
+```
+
+ASYNC PROCESSING (Worker):
+```
+function processPhoto(photoId):
+    // Download original from S3
+    original = s3.get(f"photos/{photoId}/original.jpg")
+
+    // Generate thumbnails
+    medium = resize(original, width=640)
+    thumbnail = resize(original, width=150)
+
+    // Upload thumbnails to S3
+    s3.put(f"photos/{photoId}/medium.jpg", medium)
+    s3.put(f"photos/{photoId}/thumbnail.jpg", thumbnail)
+
+    // Extract metadata
+    metadata = extractEXIF(original)
+
+    // Update database
+    db.update("UPDATE photos SET status='READY', width=?, height=?, location=? WHERE photo_id=?",
+              metadata.width, metadata.height, metadata.location, photoId)
+
+    // Publish event (photo ready)
+    kafka.publish("photo.ready", {photoId})
+```
+
+IMAGE SIZES:
+- Original: 10 MB (4000×3000) - stored for high-quality downloads
+- Medium: 200 KB (640×480) - shown in feed
+- Thumbnail: 20 KB (150×150) - shown in grid view
+
+TRADE-OFF:
+- ✅ Fast upload (don't wait for processing)
+- ✅ Optimized delivery (serve appropriate size)
+- ❌ More storage (3 copies per photo)
+
+
+DATABASE SCHEMA:
+```sql
+-- Photos table
+CREATE TABLE photos (
+    photo_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    caption TEXT,
+    location VARCHAR(255),
+    width INT,
+    height INT,
+    status VARCHAR(20),  -- "PROCESSING", "READY", "DELETED"
+    created_at TIMESTAMP,
+    INDEX idx_user_time (user_id, created_at DESC),
+    INDEX idx_location (location)
+);
+
+-- Likes table
+CREATE TABLE likes (
+    like_id BIGINT PRIMARY KEY,
+    photo_id BIGINT,
+    user_id BIGINT,
+    created_at TIMESTAMP,
+    UNIQUE INDEX idx_photo_user (photo_id, user_id),
+    INDEX idx_user (user_id)
+);
+
+-- Comments table
+CREATE TABLE comments (
+    comment_id BIGINT PRIMARY KEY,
+    photo_id BIGINT,
+    user_id BIGINT,
+    text TEXT,
+    created_at TIMESTAMP,
+    INDEX idx_photo (photo_id),
+    INDEX idx_user (user_id)
+);
+
+-- Follows table
+CREATE TABLE follows (
+    follow_id BIGINT PRIMARY KEY,
+    follower_id BIGINT,  -- User who follows
+    followee_id BIGINT,  -- User being followed
+    created_at TIMESTAMP,
+    UNIQUE INDEX idx_follower_followee (follower_id, followee_id),
+    INDEX idx_followee (followee_id)
+);
+```
+
+
+================================================================================
+DEEP DIVE 2: FEED GENERATION (FAN-OUT)
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: User has 1000 followers. When they post photo, how to update 1000 feeds?
+
+APPROACH 1: Fan-out on Read (Pull Model)
+```
+function getFeed(userId):
+    // Get list of users I follow
+    following = db.query("SELECT followee_id FROM follows WHERE follower_id=?", userId)
+
+    // Get recent photos from all followed users
+    photos = db.query("SELECT * FROM photos WHERE user_id IN (?) ORDER BY created_at DESC LIMIT 20", following)
+
+    return photos
+```
+
+TRADE-OFF:
+- ✅ Simple
+- ✅ No storage overhead (no pre-computed feeds)
+- ❌ Slow (query 1000 users every time)
+- ❌ Expensive (join across many users)
+
+
+APPROACH 2: Fan-out on Write (Push Model) ⭐ STANDARD
+```
+// When user posts photo
+function onPhotoPosted(photoId, userId):
+    // Get all followers
+    followers = db.query("SELECT follower_id FROM follows WHERE followee_id=?", userId)
+
+    // Add photo to each follower's feed (in Redis)
+    for followerId in followers:
+        redis.zadd(f"feed:{followerId}", photoId, timestamp)
+        redis.zremrangebyrank(f"feed:{followerId}", 0, -1001)  // Keep only top 1000
+```
+
+```
+// When user requests feed
+function getFeed(userId):
+    // Get photo IDs from Redis (sorted by timestamp)
+    photoIds = redis.zrevrange(f"feed:{userId}", 0, 19)  // Top 20
+
+    // Get photo metadata from database
+    photos = db.query("SELECT * FROM photos WHERE photo_id IN (?)", photoIds)
+
+    return photos
+```
+
+TRADE-OFF:
+- ✅ Fast reads (feed pre-computed)
+- ✅ Low latency (<100ms)
+- ❌ Slow writes (must update 1000 feeds)
+- ❌ Storage overhead (1000 copies of photo ID)
+
+
+APPROACH 3: Hybrid (Instagram's approach)
+- Regular users (<10K followers): Fan-out on write
+- Celebrities (>10K followers): Fan-out on read
+- Reason: Don't want to update 100M feeds when celebrity posts
+
+```
+function onPhotoPosted(photoId, userId):
+    user = db.query("SELECT follower_count FROM users WHERE user_id=?", userId)
+
+    if user.follower_count < 10000:
+        // Fan-out on write (push to all followers)
+        followers = db.query("SELECT follower_id FROM follows WHERE followee_id=?", userId)
+        for followerId in followers:
+            redis.zadd(f"feed:{followerId}", photoId, timestamp)
+    else:
+        // Fan-out on read (celebrity, don't push)
+        // Mark user as celebrity
+        redis.sadd("celebrities", userId)
+```
+
+```
+function getFeed(userId):
+    // Get pre-computed feed (from regular users)
+    photoIds = redis.zrevrange(f"feed:{userId}", 0, 19)
+
+    // Get photos from celebrities I follow (on-demand)
+    celebrities = db.query("SELECT followee_id FROM follows WHERE follower_id=? AND followee_id IN (?)",
+                           userId, redis.smembers("celebrities"))
+
+    celebrityPhotos = db.query("SELECT * FROM photos WHERE user_id IN (?) ORDER BY created_at DESC LIMIT 20",
+                               celebrities)
+
+    // Merge and sort
+    allPhotos = merge(photoIds, celebrityPhotos)
+    return allPhotos[:20]
+```
+
+TRADE-OFF:
+- ✅ Fast for most users (pre-computed)
+- ✅ Scalable for celebrities (no fan-out)
+- ❌ More complex
+
+
+OUR CHOICE: Hybrid approach
+- Reason: Best of both worlds
+- Trade-off: More complexity
+
+
+================================================================================
+DEEP DIVE 3: FOLLOW GRAPH
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: How to efficiently query "Who do I follow?" and "Who follows me?"
+
+DATABASE SCHEMA:
+```sql
+CREATE TABLE follows (
+    follow_id BIGINT PRIMARY KEY,
+    follower_id BIGINT,  -- User who follows
+    followee_id BIGINT,  -- User being followed
+    created_at TIMESTAMP,
+    UNIQUE INDEX idx_follower_followee (follower_id, followee_id),
+    INDEX idx_followee (followee_id)
+);
+```
+
+QUERIES:
+```
+-- Who do I follow?
+SELECT followee_id FROM follows WHERE follower_id = ?
+
+-- Who follows me?
+SELECT follower_id FROM follows WHERE followee_id = ?
+
+-- Do I follow user X?
+SELECT * FROM follows WHERE follower_id = ? AND followee_id = ?
+
+-- Mutual follows (friends)
+SELECT f1.followee_id FROM follows f1
+JOIN follows f2 ON f1.followee_id = f2.follower_id
+WHERE f1.follower_id = ? AND f2.followee_id = ?
+```
+
+CACHING:
+```
+// Cache follow graph in Redis
+redis.sadd(f"following:{userId}", followeeId)  // Set of users I follow
+redis.sadd(f"followers:{userId}", followerId)  // Set of users who follow me
+
+// Check if I follow user X (fast!)
+redis.sismember(f"following:{userId}", userX)
+```
+
+
+RECOMMENDATIONS (Suggested Users):
+```
+function getSuggestedUsers(userId):
+    // Get users I follow
+    following = redis.smembers(f"following:{userId}")
+
+    // Get users they follow (friends of friends)
+    suggestions = []
+    for followeeId in following:
+        theirFollowing = redis.smembers(f"following:{followeeId}")
+        suggestions.extend(theirFollowing)
+
+    // Remove users I already follow
+    suggestions = [u for u in suggestions if u not in following and u != userId]
+
+    // Count frequency (most common = best suggestion)
+    suggestions = Counter(suggestions).most_common(10)
+
+    return suggestions
+```
+
+
+================================================================================
+DATA FLOWS & TRADE-OFFS
+================================================================================
+
+UPLOAD FLOW:
+1. User uploads photo → API service receives
+2. Upload original to S3
+3. Store metadata in PostgreSQL (status='PROCESSING')
+4. Publish event to Kafka
+5. Worker processes photo (generate thumbnails)
+6. Worker updates metadata (status='READY')
+7. Worker publishes event (photo ready)
+8. Feed worker fans out to followers
+
+FEED FLOW:
+1. User requests feed → API service receives
+2. Check Redis cache (feed:{userId})
+3. If cache hit → Return photo IDs
+4. If cache miss → Query database, populate cache
+5. Fetch photo metadata from PostgreSQL
+6. Return feed to user
+
+FOLLOW FLOW:
+1. User follows another user → API service receives
+2. Insert into follows table
+3. Update Redis cache (following:{userId}, followers:{followeeId})
+4. Publish event to Kafka
+5. Feed worker adds followee's recent photos to follower's feed
+
+
+================================================================================
+MONITORING & COST
+================================================================================
+
+KEY METRICS:
+- Upload latency (time to upload photo)
+- Processing latency (time to generate thumbnails)
+- Feed latency (time to load feed)
+- Cache hit ratio (Redis)
+- Storage usage (S3)
+
+COST: ~$8.4M/month for 500M users, 100M photos/day
+
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Redis Cache   │  │ S3 (Images)   │  │ Kafka         │
+│ (Metadata)    │  │ (Feed, Users) │  │               │  │ (Events)      │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────┬───────┘
+                                                                  │
+                                                                  ▼
+                                                         ┌───────────────┐
+                                                         │ Feed Workers  │
+                                                         │ (Fan-out)     │
+                                                         └───────────────┘
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. UPLOAD PHOTO
+```
+POST /api/posts
+Content-Type: multipart/form-data
+Authorization: Bearer <JWT_TOKEN>
+
+Request:
+--boundary
+Content-Disposition: form-data; name="image"; filename="photo.jpg"
+Content-Type: image/jpeg
+
+<binary image data>
+--boundary
+Content-Disposition: form-data; name="caption"
+
+Beautiful sunset! #nature #photography
+--boundary
+Content-Disposition: form-data; name="location"
+
+San Francisco, CA
+--boundary--
+
+Response (201 Created):
+{
+  "post_id": "abc123",
+  "image_url": "https://cdn.instagram.com/abc123_1080.jpg",
+  "thumbnail_url": "https://cdn.instagram.com/abc123_150.jpg",
+  "caption": "Beautiful sunset! #nature #photography",
+  "created_at": "2024-01-01T00:00:00Z",
+  "likes": 0,
+  "comments": 0
+}
+
+Response (413 Payload Too Large):
+{
+  "error": "file_too_large",
+  "message": "Image must be less than 10 MB"
+}
+```
+
+2. GET FEED
+```
+GET /api/feed?limit=20&cursor=post_abc123
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "posts": [
+    {
+      "post_id": "abc123",
+      "image_url": "https://cdn.instagram.com/abc123_1080.jpg",
+      "caption": "Beautiful sunset!",
+      "author": {
+        "user_id": "user_789",
+        "username": "johndoe",
+        "profile_pic": "https://cdn.instagram.com/user_789.jpg"
+      },
+      "created_at": "2024-01-01T00:00:00Z",
+      "likes": 42,
+      "comments": 5,
+      "liked_by_user": false
+    },
+    ...
+  ],
+  "next_cursor": "post_abc120"
+}
+```
+
+3. LIKE POST
+```
+POST /api/posts/abc123/like
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "liked": true,
+  "likes_count": 43
+}
+
+// Unlike
+DELETE /api/posts/abc123/like
+Response (200 OK):
+{
+  "liked": false,
+  "likes_count": 42
+}
+```
+
+4. COMMENT ON POST
+```
+POST /api/posts/abc123/comments
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "text": "Amazing photo! 😍"
+}
+
+Response (201 Created):
+{
+  "comment_id": "comment_456",
+  "text": "Amazing photo! 😍",
+  "author": {
+    "user_id": "user_789",
+    "username": "johndoe"
+  },
+  "created_at": "2024-01-01T00:00:00Z"
+}
+```
+
+5. FOLLOW USER
+```
+POST /api/users/janedoe/follow
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "following": true,
+  "followers_count": 1001
+}
+```
+
+6. GET USER PROFILE
+```
+GET /api/users/johndoe
+
+Response (200 OK):
+{
+  "user_id": "user_789",
+  "username": "johndoe",
+  "display_name": "John Doe",
+  "bio": "Photographer | Traveler",
+  "profile_pic": "https://cdn.instagram.com/user_789.jpg",
+  "followers": 1000,
+  "following": 500,
+  "posts": 250,
+  "is_following": false,
+  "is_private": false
+}
+```
+
+7. SEARCH USERS/HASHTAGS
+```
+GET /api/search?q=nature&type=hashtags
+
+Response (200 OK):
+{
+  "results": [
+    {
+      "hashtag": "#nature",
+      "post_count": 1000000
+    },
+    {
+      "hashtag": "#naturephotography",
+      "post_count": 500000
+    }
+  ]
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - Post/comment created
+204 No Content      - Post deleted
+400 Bad Request     - Invalid image format
+401 Unauthorized    - Invalid/missing JWT
+403 Forbidden       - Private account
+404 Not Found       - Post/user not found
+413 Payload Too Large - Image > 10 MB
+429 Too Many Requests - Rate limit
+
+================================================================================
+IMAGE UPLOAD FLOW
+================================================================================
+
+MULTIPART UPLOAD:
+```python
+@app.route("/api/posts", methods=["POST"])
+def upload_post():
+    # 1. Validate image
+    image = request.files['image']
+    if image.size > 10 * 1024 * 1024:  # 10 MB
+        return {"error": "file_too_large"}, 413
+
+    if image.content_type not in ['image/jpeg', 'image/png']:
+        return {"error": "invalid_format"}, 400
+
+    # 2. Generate post_id
+    post_id = generate_id()
+
+    # 3. Upload original to S3
+    s3_key = f"posts/{post_id}/original.jpg"
+    s3.upload(image, s3_key)
+
+    # 4. Queue image processing (async)
+    kafka.publish("image.uploaded", {
+        "post_id": post_id,
+        "s3_key": s3_key,
+        "user_id": current_user.id
+    })
+
+    # 5. Save metadata to database
+    db.insert("INSERT INTO posts (post_id, user_id, caption, created_at) VALUES (?, ?, ?, NOW())",
+              post_id, current_user.id, request.form['caption'])
+
+    # 6. Return immediately (processing happens async)
+    return {
+        "post_id": post_id,
+        "status": "processing"
+    }, 201
+
+# Image processing worker
+def process_image(post_id, s3_key):
+    # Download original
+    image = s3.download(s3_key)
+
+    # Generate multiple sizes
+    sizes = {
+        "thumbnail": (150, 150),
+        "medium": (640, 640),
+        "large": (1080, 1080)
+    }
+
+    for size_name, (width, height) in sizes.items():
+        resized = resize_image(image, width, height)
+        compressed = compress_image(resized, quality=85)
+
+        # Upload to S3
+        s3_key = f"posts/{post_id}/{size_name}.jpg"
+        s3.upload(compressed, s3_key)
+
+        # Update database
+        db.update(f"UPDATE posts SET {size_name}_url = ? WHERE post_id = ?",
+                  f"https://cdn.instagram.com/{s3_key}", post_id)
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: POST /api/posts (upload), GET /api/feed, POST /api/posts/:id/like,
+   POST /api/posts/:id/comments, POST /api/users/:id/follow
+
+Q2: How do you handle image upload?
+A: Multipart upload, validate size/format, upload to S3, async processing
+
+Q3: What image sizes do you generate?
+A: Thumbnail (150x150), medium (640x640), large (1080x1080)
+
+Q4: What status codes?
+A: 201 (created), 413 (file too large), 400 (invalid format)
+
+Q5: How do you optimize image delivery?
+A: CDN (CloudFront), multiple sizes, WebP format, lazy loading
+
+Q6: How do you handle feed generation?
+A: Hybrid fan-out (push for small followers, pull for celebrities)
+
+Q7: What's the upload size limit?
+A: 10 MB (Instagram's actual limit)
+
+Q8: How do you handle video uploads?
+A: Similar to images, but transcode to multiple formats (MP4, HLS)
+
+COST: ~$200K/month for 500M users, 100M photos/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

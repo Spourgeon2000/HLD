@@ -1,0 +1,362 @@
+================================================================================
+DISTRIBUTED CACHE - MEMCACHED/REDIS CLUSTER
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Consistent hashing, replication, eviction)
+
+PROBLEM: Build distributed cache like Memcached/Redis Cluster
+- Store key-value pairs across multiple nodes
+- Handle node failures gracefully
+- Fast reads/writes (<1ms)
+- Handle 1M requests/sec
+
+KEY CHALLENGES:
+1. DISTRIBUTION: Distribute data across nodes
+2. CONSISTENCY: Handle node failures without data loss
+3. REPLICATION: Replicate data for high availability
+4. EVICTION: Evict data when memory full
+5. SCALABILITY: 1M requests/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. BASIC OPERATIONS ⭐ CORE
+   - GET(key) → value
+   - SET(key, value)
+   - DELETE(key)
+   - TTL support
+
+2. DISTRIBUTION
+   - Distribute data across multiple nodes
+   - Consistent hashing (minimize data movement on node add/remove)
+
+3. REPLICATION
+   - Replicate data to multiple nodes (3 replicas)
+   - Handle node failures
+
+4. EVICTION
+   - LRU (Least Recently Used)
+   - LFU (Least Frequently Used)
+   - TTL-based
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 1M requests/sec
+   - Support 100GB-1TB data
+   - Horizontal scaling (add more nodes)
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Replication (master-slave)
+   - Auto-failover
+
+3. LATENCY
+   - GET: <1ms (p95)
+   - SET: <2ms (p95)
+   - In-memory operations
+
+4. CONSISTENCY
+   - Eventual consistency (acceptable for cache)
+   - Strong consistency option for critical data
+
+5. DURABILITY
+   - Optional persistence (Redis AOF/RDB)
+   - Trade-off: durability vs performance
+
+6. PARTITION TOLERANCE
+   - Handle network partitions
+   - Consistent hashing for data distribution
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Clients     │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Client Library       │
+              │   (Consistent Hashing) │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Cache Node 1  │  │ Cache Node 2  │  │ Cache Node 3  │  │ Cache Node 4  │
+│ (Primary)     │  │ (Primary)     │  │ (Primary)     │  │ (Primary)     │
+│               │  │               │  │               │  │               │
+│ Replica of 2  │  │ Replica of 3  │  │ Replica of 4  │  │ Replica of 1  │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: CONSISTENT HASHING
+================================================================================
+
+PROBLEM: Distribute keys across nodes, minimize data movement on node add/remove
+
+NAIVE APPROACH: Hash Modulo
+```
+function getNode(key, nodes):
+    hash = hashCode(key)
+    index = hash % len(nodes)
+    return nodes[index]
+```
+TRADE-OFF: ❌ When node added/removed, most keys need to be remapped
+
+CONSISTENT HASHING ⭐ STANDARD
+```
+class ConsistentHashing:
+    def __init__(self, nodes, virtualNodes=150):
+        self.ring = {}  // hash → node
+        self.sortedHashes = []
+        self.virtualNodes = virtualNodes
+        
+        for node in nodes:
+            self.addNode(node)
+    
+    def addNode(self, node):
+        // Add virtual nodes (improve distribution)
+        for i in range(self.virtualNodes):
+            virtualKey = f"{node}:{i}"
+            hash = hashCode(virtualKey)
+            self.ring[hash] = node
+            self.sortedHashes.append(hash)
+        
+        self.sortedHashes.sort()
+    
+    def removeNode(self, node):
+        for i in range(self.virtualNodes):
+            virtualKey = f"{node}:{i}"
+            hash = hashCode(virtualKey)
+            del self.ring[hash]
+            self.sortedHashes.remove(hash)
+    
+    def getNode(self, key):
+        if not self.ring:
+            return None
+        
+        hash = hashCode(key)
+        
+        // Find first node clockwise on ring
+        for h in self.sortedHashes:
+            if h >= hash:
+                return self.ring[h]
+        
+        // Wrap around to first node
+        return self.ring[self.sortedHashes[0]]
+```
+
+TRADE-OFF:
+- ✅ Minimal data movement (only 1/N keys remapped when node added/removed)
+- ✅ Even distribution (virtual nodes)
+- ❌ More complex
+
+================================================================================
+DEEP DIVE 2: REPLICATION
+================================================================================
+
+PROBLEM: Handle node failures without data loss
+
+APPROACH: Replicate to next N nodes on ring ⭐
+```
+class DistributedCache:
+    def __init__(self, nodes, replicationFactor=3):
+        self.consistentHash = ConsistentHashing(nodes)
+        self.replicationFactor = replicationFactor
+    
+    def getNodes(self, key):
+        // Get primary node
+        primaryNode = self.consistentHash.getNode(key)
+        
+        // Get replica nodes (next N nodes on ring)
+        nodes = [primaryNode]
+        currentHash = hashCode(key)
+        
+        for i in range(self.replicationFactor - 1):
+            // Find next node on ring
+            nextNode = self.consistentHash.getNextNode(currentHash)
+            nodes.append(nextNode)
+            currentHash = hashCode(nextNode)
+        
+        return nodes
+    
+    def set(self, key, value):
+        nodes = self.getNodes(key)
+        
+        // Write to all replica nodes
+        for node in nodes:
+            node.set(key, value)
+    
+    def get(self, key):
+        nodes = self.getNodes(key)
+        
+        // Read from first available node
+        for node in nodes:
+            try:
+                value = node.get(key)
+                if value:
+                    return value
+            except:
+                continue
+        
+        return None
+```
+
+TRADE-OFF:
+- ✅ High availability (data not lost if node fails)
+- ❌ More storage (3x replication)
+- ❌ Slower writes (write to 3 nodes)
+
+================================================================================
+DEEP DIVE 3: EVICTION POLICIES
+================================================================================
+
+LRU (Least Recently Used) ⭐ STANDARD
+```
+class LRUCache:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.cache = OrderedDict()
+    
+    def get(self, key):
+        if key in self.cache:
+            // Move to end (most recently used)
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        return None
+    
+    def set(self, key, value):
+        if key in self.cache:
+            self.cache.move_to_end(key)
+        self.cache[key] = value
+        
+        if len(self.cache) > self.capacity:
+            // Evict least recently used
+            self.cache.popitem(last=False)
+```
+
+LFU (Least Frequently Used)
+```
+class LFUCache:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.cache = {}  // key → (value, frequency)
+        self.frequencies = {}  // frequency → set of keys
+    
+    def get(self, key):
+        if key in self.cache:
+            value, freq = self.cache[key]
+            
+            // Increment frequency
+            self.frequencies[freq].remove(key)
+            self.frequencies[freq + 1].add(key)
+            self.cache[key] = (value, freq + 1)
+            
+            return value
+        return None
+    
+    def set(self, key, value):
+        if len(self.cache) >= self.capacity:
+            // Evict least frequently used
+            minFreq = min(self.frequencies.keys())
+            evictKey = self.frequencies[minFreq].pop()
+            del self.cache[evictKey]
+        
+        self.cache[key] = (value, 1)
+        self.frequencies[1].add(key)
+```
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+```python
+class DistributedCache:
+    def __init__(self, nodes):
+        self.consistentHash = ConsistentHashing(nodes)
+        self.replicationFactor = 3
+    
+    def set(self, key, value, ttl=None):
+        nodes = self.consistentHash.getNodes(key, self.replicationFactor)
+        
+        for node in nodes:
+            try:
+                node.set(key, value, ttl)
+            except Exception as e:
+                print(f"Failed to write to node {node}: {e}")
+    
+    def get(self, key):
+        nodes = self.consistentHash.getNodes(key, self.replicationFactor)
+        
+        for node in nodes:
+            try:
+                value = node.get(key)
+                if value:
+                    return value
+            except:
+                continue
+        
+        return None
+    
+    def delete(self, key):
+        nodes = self.consistentHash.getNodes(key, self.replicationFactor)
+        
+        for node in nodes:
+            try:
+                node.delete(key)
+            except:
+                continue
+
+# Usage
+cache = DistributedCache([
+    CacheNode("node1", "localhost:6379"),
+    CacheNode("node2", "localhost:6380"),
+    CacheNode("node3", "localhost:6381"),
+    CacheNode("node4", "localhost:6382")
+])
+
+cache.set("user:123", {"name": "John", "age": 30})
+user = cache.get("user:123")
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. GET
+GET /api/cache/{key}
+Response (200): {"value": "hello"}
+Response (404): {"error": "key not found"}
+
+2. SET
+POST /api/cache/{key}
+{"value": "hello", "ttl": 3600}
+Response (201)
+
+3. DELETE
+DELETE /api/cache/{key}
+Response (204)
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 204 No Content, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you handle cache invalidation?
+A: TTL expiration, LRU eviction, manual invalidation
+
+Q: What is cache-aside pattern?
+A: App checks cache first, if miss, load from DB and populate cache
+
+Q: What API endpoints?
+A: GET /api/cache/{key}, POST /api/cache/{key}, DELETE /api/cache/{key}
+
+COST: ~$10K/month for 1M requests/sec
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

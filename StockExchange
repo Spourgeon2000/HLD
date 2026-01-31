@@ -1,0 +1,395 @@
+================================================================================
+STOCK EXCHANGE - TRADING PLATFORM
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Order matching, low latency, consistency)
+
+PROBLEM: Build stock trading platform like NASDAQ/NYSE
+- Place buy/sell orders
+- Match orders (order book)
+- Execute trades
+- Handle 100K orders/sec with <1ms latency
+
+KEY CHALLENGES:
+1. ORDER MATCHING: Match buy/sell orders efficiently
+2. LATENCY: <1ms order execution
+3. CONSISTENCY: No double-execution, accurate pricing
+4. FAIRNESS: First-come-first-served (FIFO)
+5. SCALABILITY: 100K orders/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. ORDER PLACEMENT ⭐ CORE
+   - Place market order (buy/sell at current price)
+   - Place limit order (buy/sell at specific price)
+   - Cancel order
+
+2. ORDER MATCHING
+   - Match buy/sell orders
+   - Execute trades
+   - Update order book
+
+3. ORDER BOOK
+   - View current bids (buy orders)
+   - View current asks (sell orders)
+   - Real-time updates
+
+4. TRADE HISTORY
+   - View executed trades
+   - View order history
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. LATENCY
+   - Order placement: <1ms (p99)
+   - Order matching: <100μs
+   - Market data: <10ms (p95)
+   - Ultra-low latency critical!
+
+2. THROUGHPUT
+   - Handle 116K orders/sec
+   - Process 58K trades/sec
+   - Broadcast 1M market data updates/sec
+
+3. AVAILABILITY
+   - 99.99% uptime during trading hours
+   - Hot standby for failover
+   - No downtime during trading
+
+4. CONSISTENCY
+   - Strong consistency for order matching
+   - ACID transactions for trades
+   - No double-execution
+
+5. FAIRNESS
+   - Price-time priority (best price first, then earliest)
+   - No front-running
+   - Fair order matching
+
+6. RELIABILITY
+   - Never lose orders (persist to disk)
+   - Audit trail for all trades
+   - Disaster recovery (RPO <1s, RTO <1min)
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- Orders/day: 10B
+- Orders/sec: 10B / 86400 = 116K orders/sec
+- Trades/day: 5B (50% of orders matched)
+- Latency requirement: <1ms
+
+COST: ~$500K/month (high-performance infrastructure)
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Traders     │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Gateway (FIX)        │
+              └────────────┬───────────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Matching Engine      │
+              │   (In-memory)          │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Redis         │  │ Kafka         │
+│ (Trades)      │  │ (Order Book)  │  │ (Events)      │
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: ORDER MATCHING ENGINE
+================================================================================
+
+ORDER BOOK DATA STRUCTURE:
+```python
+from sortedcontainers import SortedDict
+
+class OrderBook:
+    def __init__(self, symbol):
+        self.symbol = symbol
+        self.bids = SortedDict()  // price → list of orders (descending)
+        self.asks = SortedDict()  // price → list of orders (ascending)
+    
+    def addOrder(self, order):
+        if order.side == "BUY":
+            if order.price not in self.bids:
+                self.bids[order.price] = []
+            self.bids[order.price].append(order)
+        else:  // SELL
+            if order.price not in self.asks:
+                self.asks[order.price] = []
+            self.asks[order.price].append(order)
+    
+    def removeOrder(self, order):
+        if order.side == "BUY":
+            self.bids[order.price].remove(order)
+            if not self.bids[order.price]:
+                del self.bids[order.price]
+        else:
+            self.asks[order.price].remove(order)
+            if not self.asks[order.price]:
+                del self.asks[order.price]
+    
+    def getBestBid(self):
+        // Highest buy price
+        if self.bids:
+            return self.bids.peekitem(-1)  // Last item (highest price)
+        return None
+    
+    def getBestAsk(self):
+        // Lowest sell price
+        if self.asks:
+            return self.asks.peekitem(0)  // First item (lowest price)
+        return None
+```
+
+MATCHING ALGORITHM:
+```python
+class MatchingEngine:
+    def __init__(self):
+        self.orderBooks = {}  // symbol → OrderBook
+    
+    def placeOrder(self, order):
+        if order.symbol not in self.orderBooks:
+            self.orderBooks[order.symbol] = OrderBook(order.symbol)
+        
+        orderBook = self.orderBooks[order.symbol]
+        
+        // Try to match order
+        if order.type == "MARKET":
+            self.matchMarketOrder(order, orderBook)
+        else:  // LIMIT
+            self.matchLimitOrder(order, orderBook)
+    
+    def matchMarketOrder(self, order, orderBook):
+        // Market order: execute at best available price
+        
+        if order.side == "BUY":
+            // Match with best ask (lowest sell price)
+            while order.quantity > 0 and orderBook.asks:
+                bestAskPrice, askOrders = orderBook.getBestAsk()
+                
+                for askOrder in askOrders[:]:
+                    if order.quantity == 0:
+                        break
+                    
+                    // Execute trade
+                    tradeQuantity = min(order.quantity, askOrder.quantity)
+                    self.executeTrade(order, askOrder, bestAskPrice, tradeQuantity)
+                    
+                    order.quantity -= tradeQuantity
+                    askOrder.quantity -= tradeQuantity
+                    
+                    if askOrder.quantity == 0:
+                        orderBook.removeOrder(askOrder)
+        
+        else:  // SELL
+            // Match with best bid (highest buy price)
+            while order.quantity > 0 and orderBook.bids:
+                bestBidPrice, bidOrders = orderBook.getBestBid()
+                
+                for bidOrder in bidOrders[:]:
+                    if order.quantity == 0:
+                        break
+                    
+                    tradeQuantity = min(order.quantity, bidOrder.quantity)
+                    self.executeTrade(bidOrder, order, bestBidPrice, tradeQuantity)
+                    
+                    order.quantity -= tradeQuantity
+                    bidOrder.quantity -= tradeQuantity
+                    
+                    if bidOrder.quantity == 0:
+                        orderBook.removeOrder(bidOrder)
+    
+    def matchLimitOrder(self, order, orderBook):
+        // Limit order: execute only at specified price or better
+        
+        if order.side == "BUY":
+            // Match with asks at or below limit price
+            while order.quantity > 0 and orderBook.asks:
+                bestAskPrice, askOrders = orderBook.getBestAsk()
+                
+                if bestAskPrice > order.price:
+                    break  // No match
+                
+                for askOrder in askOrders[:]:
+                    if order.quantity == 0:
+                        break
+                    
+                    tradeQuantity = min(order.quantity, askOrder.quantity)
+                    self.executeTrade(order, askOrder, bestAskPrice, tradeQuantity)
+                    
+                    order.quantity -= tradeQuantity
+                    askOrder.quantity -= tradeQuantity
+                    
+                    if askOrder.quantity == 0:
+                        orderBook.removeOrder(askOrder)
+            
+            // If not fully matched, add to order book
+            if order.quantity > 0:
+                orderBook.addOrder(order)
+        
+        else:  // SELL
+            // Match with bids at or above limit price
+            while order.quantity > 0 and orderBook.bids:
+                bestBidPrice, bidOrders = orderBook.getBestBid()
+                
+                if bestBidPrice < order.price:
+                    break
+                
+                for bidOrder in bidOrders[:]:
+                    if order.quantity == 0:
+                        break
+                    
+                    tradeQuantity = min(order.quantity, bidOrder.quantity)
+                    self.executeTrade(bidOrder, order, bestBidPrice, tradeQuantity)
+                    
+                    order.quantity -= tradeQuantity
+                    bidOrder.quantity -= tradeQuantity
+                    
+                    if bidOrder.quantity == 0:
+                        orderBook.removeOrder(bidOrder)
+            
+            if order.quantity > 0:
+                orderBook.addOrder(order)
+    
+    def executeTrade(self, buyOrder, sellOrder, price, quantity):
+        trade = {
+            "buy_order_id": buyOrder.id,
+            "sell_order_id": sellOrder.id,
+            "symbol": buyOrder.symbol,
+            "price": price,
+            "quantity": quantity,
+            "timestamp": time.time()
+        }
+        
+        // Persist trade
+        db.insert("INSERT INTO trades (buy_order_id, sell_order_id, symbol, price, quantity) VALUES (?, ?, ?, ?, ?)",
+                  trade["buy_order_id"], trade["sell_order_id"], trade["symbol"], trade["price"], trade["quantity"])
+        
+        // Publish event
+        kafka.publish("trades", trade)
+        
+        print(f"Trade executed: {quantity} shares of {buyOrder.symbol} at ${price}")
+```
+
+================================================================================
+DEEP DIVE 2: LOW LATENCY OPTIMIZATION
+================================================================================
+
+TECHNIQUES:
+1. In-memory data structures (no disk I/O)
+2. Lock-free algorithms (avoid contention)
+3. CPU pinning (dedicate CPU cores)
+4. Kernel bypass (DPDK, RDMA)
+5. Co-location (servers in same datacenter)
+
+EXAMPLE: Lock-free order book
+```cpp
+// C++ for performance
+class LockFreeOrderBook {
+    std::atomic<OrderNode*> bids;
+    std::atomic<OrderNode*> asks;
+    
+    void addOrder(Order* order) {
+        // Lock-free insertion using CAS (Compare-And-Swap)
+        OrderNode* newNode = new OrderNode(order);
+        
+        if (order->side == BUY) {
+            OrderNode* oldHead = bids.load();
+            do {
+                newNode->next = oldHead;
+            } while (!bids.compare_exchange_weak(oldHead, newNode));
+        }
+    }
+};
+```
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE orders (
+    order_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    symbol VARCHAR(10),
+    side VARCHAR(4),  -- "BUY", "SELL"
+    type VARCHAR(10),  -- "MARKET", "LIMIT"
+    price DECIMAL(10,2),
+    quantity INT,
+    filled_quantity INT,
+    status VARCHAR(20),  -- "PENDING", "FILLED", "CANCELLED"
+    created_at TIMESTAMP,
+    INDEX idx_user (user_id),
+    INDEX idx_symbol (symbol)
+);
+
+CREATE TABLE trades (
+    trade_id BIGINT PRIMARY KEY,
+    buy_order_id BIGINT,
+    sell_order_id BIGINT,
+    symbol VARCHAR(10),
+    price DECIMAL(10,2),
+    quantity INT,
+    executed_at TIMESTAMP,
+    INDEX idx_symbol_time (symbol, executed_at)
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. PLACE ORDER
+POST /api/orders
+{"symbol": "AAPL", "type": "limit", "side": "buy", "quantity": 100, "price": 150.00}
+Response (201): {"order_id": "order_123", "status": "pending"}
+
+2. CANCEL ORDER
+DELETE /api/orders/order_123
+Response (200): {"order_id": "order_123", "status": "cancelled"}
+
+3. GET ORDER BOOK
+GET /api/orderbook?symbol=AAPL
+Response (200): {"bids": [[150.00, 100], [149.99, 200]], "asks": [[150.01, 150], [150.02, 300]]}
+
+4. GET ORDER STATUS
+GET /api/orders/order_123
+Response (200): {"order_id": "order_123", "status": "filled", "filled_quantity": 100}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you match orders?
+A: Price-time priority - best price first, then earliest timestamp
+
+Q: What data structure for order book?
+A: Two heaps (max heap for bids, min heap for asks) or sorted map
+
+Q: How do you achieve <1ms latency?
+A: In-memory matching engine, lock-free data structures, co-located servers
+
+Q: What API endpoints?
+A: POST /api/orders, DELETE /api/orders/:id, GET /api/orderbook, GET /api/orders/:id
+
+COST: ~$500K/month for 116K orders/sec with <1ms latency
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

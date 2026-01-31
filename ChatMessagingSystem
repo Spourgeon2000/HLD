@@ -1,0 +1,662 @@
+================================================================================
+CHAT/MESSAGING SYSTEM (WhatsApp/Slack) - HIGH LEVEL DESIGN
+================================================================================
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (10 key points)
+4-6 min   | Non-Functional Requirements (7 key points)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Database Schema
+35-40 min | API Design
+40-50 min | Message Delivery & Data Flows
+50-60 min | Deep Dives & Scale
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30-45 seconds)
+================================================================================
+
+1. ONE-TO-ONE MESSAGING
+   - Send text messages between two users
+   - Real-time delivery (push notifications)
+   - Message status: sent, delivered, read
+
+2. GROUP MESSAGING
+   - Create groups (up to 256 members)
+   - Send messages to group
+   - Add/remove members
+
+3. MEDIA SHARING
+   - Share images, videos, documents
+   - Support up to 100MB file size
+
+4. MESSAGE HISTORY
+   - Store message history (last 30 days for free, unlimited for premium)
+   - Search messages by keyword
+
+5. ONLINE STATUS
+   - Show user online/offline status
+   - Last seen timestamp
+
+6. TYPING INDICATORS
+   - Show "User is typing..." indicator
+
+7. READ RECEIPTS
+   - Show message read status (double checkmark)
+
+8. PUSH NOTIFICATIONS
+   - Notify users of new messages when offline
+
+9. MULTI-DEVICE SUPPORT
+   - Sync messages across devices (phone, web, desktop)
+
+10. END-TO-END ENCRYPTION (Optional for advanced discussion)
+    - Encrypt messages on sender device
+    - Decrypt on receiver device
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 20-30 seconds)
+================================================================================
+
+1. AVAILABILITY: 99.99% uptime
+2. LATENCY: Message delivery <500ms, Real-time updates <1s
+3. THROUGHPUT: 1 million messages/sec
+4. SCALABILITY: Support 1 billion users, 100 million concurrent connections
+5. CONSISTENCY: Strong consistency for message ordering
+6. DURABILITY: 99.999% for message data
+7. SECURITY: End-to-end encryption, TLS for transport
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+                    ┌──────────────┐              ┌──────────────┐
+                    │ Mobile App   │              │  Web Client  │
+                    └──────┬───────┘              └──────┬───────┘
+                           │                             │
+                           └──────────┬──────────────────┘
+                                      ▼
+                         ┌────────────────────────┐
+                         │   WebSocket Gateway    │
+                         │   (Persistent Conn)    │
+                         └────────────┬───────────┘
+                                      │
+        ┌─────────────────────────────┼─────────────────────────────┐
+        │                             │                             │
+        ▼                             ▼                             ▼
+┌───────────────┐           ┌───────────────┐           ┌───────────────┐
+│ Message       │           │  Presence     │           │  Group        │
+│ Service       │           │  Service      │           │  Service      │
+└───────┬───────┘           └───────┬───────┘           └───────┬───────┘
+        │                           │                           │
+        ▼                           ▼                           ▼
+┌───────────────┐           ┌───────────────┐           ┌───────────────┐
+│ Kafka         │           │ Redis         │           │  GroupDB      │
+│ (messages)    │           │ (user:online) │           │ (PostgreSQL)  │
+└───────┬───────┘           └───────────────┘           └───────────────┘
+        │
+        ▼
+┌───────────────┐
+│ Message       │
+│ Processor     │
+└───────┬───────┘
+        │
+        ├──────────────┬──────────────┬──────────────┐
+        ▼              ▼              ▼              ▼
+┌───────────┐  ┌───────────┐  ┌───────────┐  ┌───────────┐
+│ MessageDB │  │ S3 (Media)│  │Notification│  │ Search    │
+│(Cassandra)│  │           │  │  Service   │  │(Elastic)  │
+└───────────┘  └───────────┘  └─────┬─────┘  └───────────┘
+                                     │
+                                     ▼
+                              ┌───────────┐
+                              │ FCM/APNS  │
+                              └───────────┘
+
+
+          ┌──────────────────────────────────────────┐
+          │  Supporting Services                     │
+          ├──────────────────────────────────────────┤
+          │  • User Service (UserDB - PostgreSQL)    │
+          │  • Media Service (Upload/Download)       │
+          │  • Analytics Service (BigQuery)          │
+          │  • Session Service (Redis)               │
+          └──────────────────────────────────────────┘
+
+
+================================================================================
+CORE SERVICES
+================================================================================
+
+1. WEBSOCKET GATEWAY ⭐ CRITICAL
+   - Maintains persistent WebSocket connections with clients
+   - Routes messages to appropriate services
+   - Handles connection lifecycle (connect, disconnect, reconnect)
+   - Scales horizontally (1000 connections per instance)
+   - Uses sticky sessions (user always connects to same instance)
+
+2. MESSAGE SERVICE
+   - Receives messages from sender
+   - Validates message (spam check, size limit)
+   - Publishes to Kafka for async processing
+   - Returns acknowledgment to sender
+   - APIs:
+     * POST /message/send
+     * GET /message/history
+
+3. MESSAGE PROCESSOR (Kafka Consumer)
+   - Consumes messages from Kafka
+   - Stores message in MessageDB (Cassandra)
+   - Delivers message to recipient via WebSocket Gateway
+   - Sends push notification if recipient offline
+   - Updates message status (sent → delivered → read)
+
+4. PRESENCE SERVICE
+   - Tracks user online/offline status
+   - Stores in Redis: Key = user_id, Value = {status, last_seen, device_id}
+   - Publishes presence updates to subscribers
+   - APIs:
+     * POST /presence/update
+     * GET /presence/status/{userId}
+
+5. GROUP SERVICE
+   - Manages group creation, membership
+   - Stores group metadata in GroupDB
+   - Handles group message fanout (send to all members)
+   - APIs:
+     * POST /group/create
+     * POST /group/{groupId}/add-member
+     * GET /group/{groupId}/members
+
+6. NOTIFICATION SERVICE
+   - Sends push notifications for offline users
+   - Integrates with FCM (Android) and APNS (iOS)
+   - Batches notifications to reduce API calls
+   - APIs:
+     * POST /notification/send
+
+7. MEDIA SERVICE
+   - Handles file uploads (images, videos, documents)
+   - Stores files in S3
+   - Generates thumbnails for images/videos
+   - Returns CDN URL for download
+   - APIs:
+     * POST /media/upload
+     * GET /media/{mediaId}
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+1. MESSAGEDB (Cassandra - optimized for writes and time-series queries)
+   Table: messages
+   - conversation_id (UUID, partition key) - hash(user1_id, user2_id)
+   - message_id (UUID, clustering key, ordered by timestamp)
+   - sender_id (UUID)
+   - receiver_id (UUID)
+   - content (TEXT)
+   - media_url (TEXT, nullable)
+   - status (ENUM: SENT, DELIVERED, READ)
+   - created_at (TIMESTAMP)
+   - is_deleted (BOOLEAN)
+
+   Partition by conversation_id ensures all messages in a conversation are on same node
+   Clustering by message_id (time-based UUID) ensures chronological order
+
+2. GROUPDB (PostgreSQL)
+   Table: groups
+   - group_id (UUID, PK)
+   - group_name (VARCHAR)
+   - created_by (UUID)
+   - created_at (TIMESTAMP)
+
+   Table: group_members
+   - group_id (UUID, FK)
+   - user_id (UUID)
+   - joined_at (TIMESTAMP)
+   - role (ENUM: ADMIN, MEMBER)
+   - PRIMARY KEY (group_id, user_id)
+
+3. REDIS (for presence and sessions)
+   Key: user:{user_id}:presence
+   Value: {"status": "online", "last_seen": "2026-01-31T10:00:00Z", "device_id": "abc"}
+   TTL: 5 minutes (auto-expire if no heartbeat)
+
+   Key: session:{session_id}
+   Value: {"user_id": "uuid", "ws_server": "ws-server-5"}
+   TTL: 24 hours
+
+
+================================================================================
+API DESIGN
+================================================================================
+
+1. SEND MESSAGE (1-to-1)
+   POST /api/v1/message/send
+   Request:
+   {
+     "sender_id": "uuid",
+     "receiver_id": "uuid",
+     "content": "Hello!",
+     "media_url": null,
+     "client_msg_id": "uuid" (for idempotency)
+   }
+   Response:
+   {
+     "message_id": "uuid",
+     "status": "SENT",
+     "timestamp": "2026-01-31T10:00:00Z"
+   }
+
+2. SEND GROUP MESSAGE
+   POST /api/v1/message/send-group
+   Request:
+   {
+     "sender_id": "uuid",
+     "group_id": "uuid",
+     "content": "Hello everyone!",
+     "client_msg_id": "uuid"
+   }
+   Response:
+   {
+     "message_id": "uuid",
+     "status": "SENT",
+     "timestamp": "2026-01-31T10:00:00Z"
+   }
+
+3. GET MESSAGE HISTORY
+   GET /api/v1/message/history?conversation_id=uuid&limit=50&cursor=timestamp
+   Response:
+   {
+     "messages": [
+       {
+         "message_id": "uuid",
+         "sender_id": "uuid",
+         "content": "Hello!",
+         "timestamp": "2026-01-31T10:00:00Z",
+         "status": "READ"
+       }
+     ],
+     "next_cursor": "timestamp"
+   }
+
+4. UPDATE PRESENCE
+   POST /api/v1/presence/update
+   Request: {"user_id": "uuid", "status": "online"}
+   Response: {"status": "ok"}
+
+5. MARK AS READ
+   POST /api/v1/message/mark-read
+   Request: {"message_id": "uuid", "user_id": "uuid"}
+   Response: {"status": "ok"}
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+📌 MESSAGE SEND FLOW (1-to-1)
+================================================================================
+
+Sender App → WebSocket Gateway → Message Service
+                                        ↓
+                                  Validate message
+                                        ↓
+                                  Publish to Kafka
+                                        ↓
+                                  Return ACK to sender
+                                        ↓
+                              Message Processor (Consumer)
+                                        ↓
+                    ┌───────────────────┴───────────────────┐
+                    ▼                                       ▼
+            Store in MessageDB                    Check receiver online?
+            (Cassandra)                                     │
+                                                            ├─ YES → Send via WebSocket
+                                                            │         (real-time delivery)
+                                                            │
+                                                            └─ NO → Send push notification
+                                                                    (FCM/APNS)
+
+
+📌 GROUP MESSAGE FLOW
+================================================================================
+
+Sender → Message Service → Kafka → Message Processor
+                                          ↓
+                                    Get group members
+                                    (from GroupDB)
+                                          ↓
+                                    Fanout to all members
+                                    (parallel delivery)
+                                          ↓
+                        ┌─────────────────┴─────────────────┐
+                        ▼                                   ▼
+                Online members                      Offline members
+                (WebSocket)                         (Push notification)
+
+
+📌 WEBSOCKET CONNECTION FLOW
+================================================================================
+
+Client → Load Balancer → WebSocket Gateway
+                                ↓
+                          Authenticate user
+                                ↓
+                          Create session
+                                ↓
+                    Store session in Redis
+                    (user_id → ws_server mapping)
+                                ↓
+                    Send heartbeat every 30s
+                                ↓
+                    Update presence (online)
+
+
+📌 MESSAGE DELIVERY GUARANTEE FLOW
+================================================================================
+
+1. Sender sends message → Message Service assigns message_id
+2. Message Service publishes to Kafka (at-least-once delivery)
+3. Message Processor consumes from Kafka
+4. Message Processor stores in Cassandra (idempotent write using message_id)
+5. Message Processor delivers to receiver
+6. Receiver sends ACK → Update status to DELIVERED
+7. Receiver reads message → Update status to READ
+
+
+================================================================================
+WEBSOCKET GATEWAY DESIGN (CRITICAL FOR UBER/GOOGLE)
+================================================================================
+
+CHALLENGE: How to route messages to the correct WebSocket server?
+
+SOLUTION: Session Registry in Redis
+
+1. USER CONNECTS
+   - User connects to ws-server-5 (via load balancer)
+   - ws-server-5 stores mapping in Redis:
+     Key: user:{user_id}:session
+     Value: {"ws_server": "ws-server-5", "connection_id": "conn-123"}
+
+2. MESSAGE DELIVERY
+   - Message Processor needs to deliver message to User B
+   - Message Processor queries Redis: user:{user_b_id}:session
+   - Gets ws_server = "ws-server-5"
+   - Message Processor publishes to Kafka topic: ws-server-5-inbox
+   - ws-server-5 consumes from its inbox topic
+   - ws-server-5 delivers message via WebSocket connection
+
+ALTERNATIVE: Use Redis Pub/Sub
+   - Each WebSocket server subscribes to channel: user:{user_id}
+   - Message Processor publishes to channel: user:{user_id}
+   - Correct WebSocket server receives and delivers
+
+
+================================================================================
+SCALING WEBSOCKET CONNECTIONS
+================================================================================
+
+PROBLEM: Each WebSocket server can handle ~10K connections
+         Need to support 100M concurrent users = 10,000 servers
+
+SOLUTION 1: Consistent Hashing
+   - Hash user_id to determine which WebSocket server to connect to
+   - Load balancer uses consistent hashing to route connections
+   - Ensures same user always connects to same server (sticky sessions)
+
+SOLUTION 2: Service Discovery
+   - WebSocket servers register with service registry (Consul/Zookeeper)
+   - Client queries service registry to find available server
+   - Client connects directly to assigned server
+
+SOLUTION 3: Connection Pooling
+   - Use long-polling as fallback for clients that can't maintain WebSocket
+   - Reduces concurrent connections
+
+
+================================================================================
+MESSAGE ORDERING & CONSISTENCY
+================================================================================
+
+CHALLENGE: Ensure messages are delivered in order
+
+SOLUTION 1: Kafka Partitioning
+   - Partition Kafka by conversation_id
+   - All messages in same conversation go to same partition
+   - Kafka guarantees order within partition
+   - Single consumer per partition ensures sequential processing
+
+SOLUTION 2: Cassandra Clustering Key
+   - Use time-based UUID (v1) as clustering key
+   - Cassandra stores messages in chronological order
+   - Queries return messages in order automatically
+
+SOLUTION 3: Vector Clocks (Advanced)
+   - Each client maintains vector clock
+   - Attach vector clock to each message
+   - Receiver uses vector clock to order messages
+   - Handles out-of-order delivery
+
+
+================================================================================
+GROUP MESSAGE OPTIMIZATION
+================================================================================
+
+CHALLENGE: Sending message to 256 group members is expensive
+
+SOLUTION 1: Fanout-on-Write (Current approach)
+   - When message sent, immediately fanout to all members
+   - Store 256 copies in MessageDB (one per member)
+   - Pros: Fast reads (each user queries their own messages)
+   - Cons: Expensive writes (256 writes per message)
+
+SOLUTION 2: Fanout-on-Read
+   - Store only 1 copy of message in GroupMessageDB
+   - When user opens group chat, query GroupMessageDB
+   - Pros: Fast writes (1 write per message)
+   - Cons: Slow reads (need to query group table)
+
+SOLUTION 3: Hybrid Approach (Recommended for Uber/Google)
+   - For small groups (<10 members): Fanout-on-Write
+   - For large groups (>10 members): Fanout-on-Read
+   - Cache recent group messages in Redis
+
+
+================================================================================
+READ RECEIPTS & TYPING INDICATORS
+================================================================================
+
+READ RECEIPTS:
+   - When user reads message, send event to Message Service
+   - Message Service updates status in MessageDB
+   - Message Service notifies sender via WebSocket
+   - Optimization: Batch read receipts (send every 5 seconds)
+
+TYPING INDICATORS:
+   - When user types, send event to Presence Service
+   - Presence Service publishes to Redis Pub/Sub: channel = conversation:{id}
+   - Receiver subscribes to channel, receives typing event
+   - Optimization: Throttle typing events (max 1 per second)
+
+
+================================================================================
+MULTI-DEVICE SYNC
+================================================================================
+
+CHALLENGE: User has phone, web, desktop - all need same messages
+
+SOLUTION:
+   - Each device has unique device_id
+   - User can have multiple active sessions (one per device)
+   - When message arrives, deliver to ALL active sessions
+   - Store last_seen_message_id per device
+   - When device comes online, sync messages since last_seen_message_id
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+Assumptions:
+- 1 billion users
+- 100 million daily active users (DAU)
+- Each user sends 50 messages/day
+- Average message size: 100 bytes
+
+Traffic:
+- Messages/day: 100M × 50 = 5 billion
+- Messages/sec: 5B / 86400 = 58K messages/sec
+- Peak (3x): 174K messages/sec
+
+Storage:
+- Messages/day: 5B × 100 bytes = 500 GB/day
+- Messages/year: 500 GB × 365 = 182.5 TB/year
+- With replication (3x): 547.5 TB/year
+
+WebSocket Connections:
+- Concurrent users: 100M
+- Connections per server: 10K
+- Servers needed: 100M / 10K = 10,000 servers
+
+Bandwidth:
+- Outgoing: 58K msg/sec × 100 bytes = 5.8 MB/sec = 46 Mbps
+- With overhead (2x): 92 Mbps
+
+
+================================================================================
+DEEP DIVE TOPICS (CRITICAL FOR UBER/GOOGLE)
+================================================================================
+
+1. HOW TO HANDLE MESSAGE DELIVERY FAILURES?
+   - Use exponential backoff for retries
+   - Store failed messages in Dead Letter Queue (DLQ)
+   - Manual intervention for DLQ messages
+   - Client-side retry with exponential backoff
+
+2. HOW TO PREVENT DUPLICATE MESSAGES?
+   - Use client_msg_id (client-generated UUID) for idempotency
+   - Message Service checks if client_msg_id already exists
+   - If exists, return existing message_id (don't create duplicate)
+   - Cassandra's idempotent writes (same message_id = same row)
+
+3. HOW TO HANDLE NETWORK PARTITIONS?
+   - Use Kafka for durability (messages persisted even if consumer down)
+   - Client stores messages locally (SQLite) until ACK received
+   - Implement retry logic with exponential backoff
+   - Show "Message not sent" indicator in UI
+
+4. HOW TO IMPLEMENT END-TO-END ENCRYPTION?
+   - Generate key pair (public/private) on each device
+   - Exchange public keys via server
+   - Encrypt message with receiver's public key
+   - Server stores encrypted message (can't read content)
+   - Receiver decrypts with private key
+   - Challenge: Group messages (use shared group key)
+
+5. HOW TO HANDLE SPAM/ABUSE?
+   - Rate limiting: Max 100 messages/min per user
+   - Content moderation: ML model to detect spam
+   - User reports: Allow users to report spam
+   - Blacklist: Block known spammers
+
+6. HOW TO OPTIMIZE FOR MOBILE NETWORKS?
+   - Use message compression (gzip)
+   - Batch messages (send multiple messages in one request)
+   - Use delta sync (only send changed data)
+   - Implement offline mode (queue messages locally)
+
+7. HOW TO SEARCH MESSAGES?
+   - Index messages in Elasticsearch
+   - Search by keyword, sender, date range
+   - Pagination for large result sets
+   - Privacy: Only index user's own messages
+
+
+================================================================================
+TRADE-OFFS & DESIGN DECISIONS
+================================================================================
+
+1. WEBSOCKET vs LONG-POLLING
+   - WebSocket: Real-time, low latency, persistent connection
+   - Long-Polling: Fallback for old browsers, higher latency
+   - Decision: Use WebSocket with long-polling fallback
+
+2. KAFKA vs RABBITMQ
+   - Kafka: High throughput, durable, replay capability
+   - RabbitMQ: Lower latency, easier to use
+   - Decision: Use Kafka for scalability and durability
+
+3. CASSANDRA vs MONGODB
+   - Cassandra: Better for write-heavy, time-series data
+   - MongoDB: Better for complex queries, flexible schema
+   - Decision: Use Cassandra for message storage (write-heavy)
+
+4. FANOUT-ON-WRITE vs FANOUT-ON-READ
+   - Fanout-on-Write: Fast reads, expensive writes
+   - Fanout-on-Read: Fast writes, expensive reads
+   - Decision: Hybrid (small groups = write, large groups = read)
+
+
+================================================================================
+MONITORING & OBSERVABILITY
+================================================================================
+
+KEY METRICS:
+- Message delivery latency (p50, p95, p99)
+- WebSocket connection count
+- Message throughput (messages/sec)
+- Kafka consumer lag
+- Database query latency
+- Error rate (failed deliveries)
+
+ALERTS:
+- Consumer lag > 1000 messages
+- Message delivery latency > 5 seconds
+- WebSocket connection failures > 5%
+- Database errors > 1%
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEND MESSAGE (WebSocket)
+{"type": "message", "to": "user_456", "text": "Hello!", "message_id": "msg_123"}
+Response: {"type": "ack", "message_id": "msg_123", "status": "sent"}
+
+2. GET MESSAGES (HTTP)
+GET /api/messages?user_id=user_456&since=1640995200&limit=100
+Response (200): {"messages": [...], "has_more": true}
+
+3. CREATE GROUP
+POST /api/groups
+{"name": "Team Chat", "members": ["user_456", "user_789"]}
+Response (201): {"group_id": "group_abc"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you deliver messages in real-time?
+A: WebSocket for online users, push notifications for offline users
+
+Q: How do you handle offline messages?
+A: Store in database, deliver when user comes online
+
+Q: What API endpoints?
+A: WebSocket for real-time, GET /api/messages for history, POST /api/groups
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+

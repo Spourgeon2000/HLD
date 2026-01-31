@@ -1,0 +1,362 @@
+================================================================================
+SERVICE DISCOVERY - DYNAMIC SERVICE LOCATION
+================================================================================
+🟢 LEVEL 1 - EASY (Service registry, health checks, DNS)
+
+PROBLEM: Microservices need to find each other dynamically
+- Services register themselves on startup
+- Clients discover service locations
+- Handle service failures (deregister unhealthy services)
+
+KEY CHALLENGES:
+1. REGISTRATION: Services register their location (IP, port)
+2. DISCOVERY: Clients find available service instances
+3. HEALTH CHECKS: Detect and remove unhealthy services
+4. LOAD BALANCING: Distribute requests across instances
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. SERVICE REGISTRATION ⭐ CORE
+   - Service registers on startup (name, IP, port)
+   - Service deregisters on shutdown
+   - Heartbeat (service sends periodic health check)
+
+2. SERVICE DISCOVERY
+   - Client queries for service by name
+   - Returns list of available instances
+   - Load balancing (round-robin, random, least connections)
+
+3. HEALTH CHECKS
+   - Ping services periodically
+   - Remove unhealthy services from registry
+   - Re-add when healthy
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. AVAILABILITY
+   - 99.99% uptime (critical for all services)
+   - Multi-node cluster (3-5 nodes)
+   - Leader election (Raft/Paxos)
+
+2. CONSISTENCY
+   - Strong consistency (all clients see same service list)
+   - CP system (Consistency + Partition tolerance)
+
+3. LATENCY
+   - Service lookup: <10ms (p95)
+   - Service registration: <100ms (p95)
+   - Health check: <1s
+
+4. SCALABILITY
+   - Support 10K services
+   - Handle 100K lookups/sec
+   - Registrations are rare (100/sec)
+
+5. RELIABILITY
+   - Automatic deregistration on service crash
+   - TTL-based expiration (heartbeat every 30s)
+
+6. OBSERVABILITY
+   - Track service health
+   - Alert on service failures
+   - Dashboard showing all services
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Services    │
+                    │  (Register)  │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Service Registry     │
+              │   (Consul/Eureka/      │
+              │    Zookeeper)          │
+              └────────────┬───────────┘
+                           │
+                           ▼
+                    ┌──────────────┐
+                    │  Clients     │
+                    │  (Discover)  │
+                    └──────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+SERVICE REGISTRY:
+```python
+import time
+from threading import Thread, Lock
+
+class ServiceRegistry:
+    def __init__(self):
+        self.services = {}  // serviceName → list of instances
+        self.lock = Lock()
+        
+        // Start health check thread
+        Thread(target=self.healthCheckLoop, daemon=True).start()
+    
+    def register(self, serviceName, instance):
+        with self.lock:
+            if serviceName not in self.services:
+                self.services[serviceName] = []
+            
+            // Add instance
+            instance["last_heartbeat"] = time.time()
+            self.services[serviceName].append(instance)
+            
+            print(f"Registered {serviceName}: {instance['host']}:{instance['port']}")
+    
+    def deregister(self, serviceName, instanceId):
+        with self.lock:
+            if serviceName in self.services:
+                self.services[serviceName] = [
+                    i for i in self.services[serviceName] if i["id"] != instanceId
+                ]
+                
+                print(f"Deregistered {serviceName}: {instanceId}")
+    
+    def discover(self, serviceName):
+        with self.lock:
+            if serviceName in self.services:
+                // Return healthy instances only
+                healthy = [
+                    i for i in self.services[serviceName]
+                    if time.time() - i["last_heartbeat"] < 30  // 30 second timeout
+                ]
+                return healthy
+            return []
+    
+    def heartbeat(self, serviceName, instanceId):
+        with self.lock:
+            if serviceName in self.services:
+                for instance in self.services[serviceName]:
+                    if instance["id"] == instanceId:
+                        instance["last_heartbeat"] = time.time()
+                        return True
+            return False
+    
+    def healthCheckLoop(self):
+        while True:
+            time.sleep(10)  // Check every 10 seconds
+            
+            with self.lock:
+                for serviceName, instances in self.services.items():
+                    // Remove instances that haven't sent heartbeat in 30 seconds
+                    healthy = [
+                        i for i in instances
+                        if time.time() - i["last_heartbeat"] < 30
+                    ]
+                    
+                    if len(healthy) < len(instances):
+                        print(f"Removed {len(instances) - len(healthy)} unhealthy instances of {serviceName}")
+                        self.services[serviceName] = healthy
+
+# Usage
+registry = ServiceRegistry()
+
+# Service registers itself
+registry.register("user-service", {
+    "id": "user-service-1",
+    "host": "192.168.1.10",
+    "port": 8080
+})
+
+# Service sends heartbeat every 10 seconds
+def sendHeartbeat():
+    while True:
+        registry.heartbeat("user-service", "user-service-1")
+        time.sleep(10)
+
+Thread(target=sendHeartbeat, daemon=True).start()
+
+# Client discovers service
+instances = registry.discover("user-service")
+print(f"Available instances: {instances}")
+```
+
+================================================================================
+CLIENT-SIDE LOAD BALANCING
+================================================================================
+
+```python
+class ServiceDiscoveryClient:
+    def __init__(self, registry):
+        self.registry = registry
+        self.roundRobinIndex = {}
+    
+    def call(self, serviceName, path, method="GET", data=None):
+        // Discover instances
+        instances = self.registry.discover(serviceName)
+        
+        if not instances:
+            raise Exception(f"No instances available for {serviceName}")
+        
+        // Load balancing: Round-robin
+        instance = self.roundRobin(serviceName, instances)
+        
+        // Make request
+        url = f"http://{instance['host']}:{instance['port']}{path}"
+        response = http.request(method, url, data=data)
+        
+        return response
+    
+    def roundRobin(self, serviceName, instances):
+        if serviceName not in self.roundRobinIndex:
+            self.roundRobinIndex[serviceName] = 0
+        
+        index = self.roundRobinIndex[serviceName] % len(instances)
+        self.roundRobinIndex[serviceName] += 1
+        
+        return instances[index]
+
+# Usage
+client = ServiceDiscoveryClient(registry)
+response = client.call("user-service", "/users/123")
+```
+
+================================================================================
+DNS-BASED SERVICE DISCOVERY
+================================================================================
+
+```python
+class DNSServiceDiscovery:
+    def __init__(self, dnsServer):
+        self.dnsServer = dnsServer
+    
+    def register(self, serviceName, instance):
+        // Register DNS record
+        // Example: user-service.local → 192.168.1.10
+        self.dnsServer.addRecord(f"{serviceName}.local", instance["host"])
+    
+    def discover(self, serviceName):
+        // Query DNS
+        // Returns list of IP addresses
+        ips = self.dnsServer.query(f"{serviceName}.local")
+        
+        return [{"host": ip, "port": 8080} for ip in ips]
+```
+
+TRADE-OFF:
+- ✅ Simple (use existing DNS infrastructure)
+- ❌ No health checks (DNS doesn't know if service is healthy)
+- ❌ DNS caching (changes take time to propagate)
+
+================================================================================
+CONSUL INTEGRATION
+================================================================================
+
+```python
+import consul
+
+class ConsulServiceDiscovery:
+    def __init__(self, consulHost="localhost", consulPort=8500):
+        self.consul = consul.Consul(host=consulHost, port=consulPort)
+    
+    def register(self, serviceName, instance):
+        // Register service with Consul
+        self.consul.agent.service.register(
+            name=serviceName,
+            service_id=instance["id"],
+            address=instance["host"],
+            port=instance["port"],
+            check=consul.Check.http(
+                f"http://{instance['host']}:{instance['port']}/health",
+                interval="10s"
+            )
+        )
+    
+    def deregister(self, instanceId):
+        self.consul.agent.service.deregister(instanceId)
+    
+    def discover(self, serviceName):
+        // Query Consul for healthy instances
+        _, services = self.consul.health.service(serviceName, passing=True)
+        
+        instances = []
+        for service in services:
+            instances.append({
+                "id": service["Service"]["ID"],
+                "host": service["Service"]["Address"],
+                "port": service["Service"]["Port"]
+            })
+        
+        return instances
+
+# Usage
+consul = ConsulServiceDiscovery()
+
+# Register service
+consul.register("user-service", {
+    "id": "user-service-1",
+    "host": "192.168.1.10",
+    "port": 8080
+})
+
+# Discover service
+instances = consul.discover("user-service")
+```
+
+================================================================================
+COMPARISON
+================================================================================
+
+CONSUL:
+- ✅ Built-in health checks
+- ✅ Key-value store
+- ✅ Multi-datacenter support
+- ❌ More complex
+
+EUREKA (Netflix):
+- ✅ Simple
+- ✅ Spring Boot integration
+- ❌ No built-in health checks
+
+ZOOKEEPER:
+- ✅ Strong consistency
+- ✅ Leader election
+- ❌ Complex
+- ❌ Not designed for service discovery
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. REGISTER SERVICE
+POST /api/services
+{"name": "user-service", "host": "192.168.1.10", "port": 8080, "health_check": "/health"}
+Response (201): {"service_id": "svc_123"}
+
+2. DISCOVER SERVICE
+GET /api/services/user-service
+Response (200): {"instances": [{"host": "192.168.1.10", "port": 8080, "status": "healthy"}]}
+
+3. DEREGISTER SERVICE
+DELETE /api/services/svc_123
+Response (204)
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 204 No Content, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How does service discovery work?
+A: Services register on startup, clients query registry to find instances
+
+Q: What if service crashes?
+A: Health checks detect failure, remove from registry
+
+Q: What tools?
+A: Consul, Eureka, Zookeeper, etcd
+
+COST: ~$500/month for Consul cluster
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

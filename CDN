@@ -1,0 +1,536 @@
+================================================================================
+CONTENT DELIVERY NETWORK (CDN)
+================================================================================
+🔴 LEVEL 4 - GOOGLE/UBER HARD (Edge caching, cache invalidation, DDoS protection)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Caching, Routing, Invalidation)
+4-6 min   | Non-Functional Requirements (Latency, Hit ratio, Availability)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: Cache Invalidation Strategies
+35-45 min | Deep Dive: Routing & Anycast
+45-50 min | Deep Dive: DDoS Protection
+50-55 min | Data Flows (Cache hit, Cache miss, Invalidation)
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build global CDN to serve static content (images, videos, JS/CSS)
+- Reduce latency by serving from edge locations near users
+- Reduce load on origin servers
+- Handle 10M requests/sec globally
+- Protect against DDoS attacks
+
+REAL-WORLD EXAMPLES:
+- Cloudflare: 200+ edge locations, DDoS protection
+- Akamai: Oldest CDN, 300K+ servers
+- AWS CloudFront: Integrated with S3
+- Fastly: Real-time purging, edge compute
+
+KEY CHALLENGES:
+1. LATENCY: Serve content from nearest edge (<50ms)
+2. CACHE HIT RATIO: 95%+ (minimize origin requests)
+3. CACHE INVALIDATION: Update content globally in <1 minute
+4. DDOS PROTECTION: Handle 100M requests/sec attack
+5. COST: Bandwidth is expensive ($0.08/GB)
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. CONTENT CACHING ⭐ CORE
+   - Cache static files (images, videos, JS, CSS)
+   - Serve from edge location nearest to user
+   - Cache hit: Serve from edge (<50ms)
+   - Cache miss: Fetch from origin, cache, serve
+
+2. INTELLIGENT ROUTING
+   - Route user to nearest edge location (GeoDNS)
+   - Failover to next nearest if edge down
+   - Anycast IP (same IP, different locations)
+
+3. CACHE INVALIDATION
+   - Purge specific files (URL-based)
+   - Purge by tag (e.g., all product images)
+   - Purge all (nuclear option)
+   - Propagate to all edges in <1 minute
+
+4. ORIGIN SHIELD
+   - Intermediate cache between edge and origin
+   - Reduce origin load (edges fetch from shield)
+   - Shield fetches from origin only once
+
+5. DDOS PROTECTION
+   - Rate limiting (per IP, per URL)
+   - Bot detection (challenge suspicious traffic)
+   - Absorb attack at edge (don't reach origin)
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+1. LATENCY: <50ms for cache hit, <200ms for cache miss
+2. CACHE HIT RATIO: 95%+ (only 5% requests reach origin)
+3. THROUGHPUT: 10M requests/sec globally
+4. AVAILABILITY: 99.99% (edge failures transparent to users)
+5. INVALIDATION LATENCY: <1 minute to propagate globally
+6. DDOS PROTECTION: Handle 100M requests/sec attack
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 100 edge locations globally
+- 10M requests/sec globally = 100K requests/sec per edge
+- 95% cache hit ratio (5% reach origin)
+- Average file size: 100 KB
+- Cache size per edge: 10 TB
+
+TRAFFIC:
+- Total: 10M req/sec × 100 KB = 1 TB/sec = 8 Tbps
+- Cache hits (95%): 9.5M req/sec × 100 KB = 950 GB/sec
+- Cache misses (5%): 500K req/sec × 100 KB = 50 GB/sec (to origin)
+
+STORAGE:
+- Per edge: 10 TB cache
+- Total: 100 edges × 10 TB = 1 PB
+- Origin: 100 TB (full content)
+
+COST:
+- Bandwidth: 1 TB/sec × 86400 sec/day × 30 days × $0.08/GB = $207M/month
+- Servers: 100 edges × 10 servers × $500/month = $500K/month
+- Total: ~$207.5M/month (bandwidth dominates!)
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+GLOBAL VIEW:
+================================================================================
+
+                         ┌─────────────────────┐
+                         │  GeoDNS (Route53)   │
+                         │  (Route to nearest  │
+                         │   edge location)    │
+                         └──────────┬───────────┘
+                                    │
+        ┌───────────────────────────┼───────────────────────────┐
+        │                           │                           │
+        ▼                           ▼                           ▼
+┌───────────────┐           ┌───────────────┐           ┌───────────────┐
+│  US EDGE      │           │  EU EDGE      │           │ ASIA EDGE     │
+│  (10 servers) │           │  (10 servers) │           │  (10 servers) │
+│               │           │               │           │               │
+│  Cache: 10 TB │           │  Cache: 10 TB │           │  Cache: 10 TB │
+└───────┬───────┘           └───────┬───────┘           └───────┬───────┘
+        │                           │                           │
+        │ Cache miss                │ Cache miss                │ Cache miss
+        │                           │                           │
+        └───────────────────────────┼───────────────────────────┘
+                                    │
+                                    ▼
+                         ┌─────────────────────┐
+                         │  ORIGIN SHIELD      │
+                         │  (Regional cache)   │
+                         │  Cache: 50 TB       │
+                         └──────────┬───────────┘
+                                    │
+                                    │ Cache miss
+
+
+
+================================================================================
+DEEP DIVE 1: CACHE INVALIDATION STRATEGIES
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: How to update cached content across 100+ edge locations?
+
+CHALLENGE: "There are only two hard things in Computer Science: cache invalidation and naming things" - Phil Karlton
+
+SCENARIO:
+- Website updates logo.png
+- Logo cached at 100 edge locations
+- Need to serve new logo to all users
+- Can't wait for TTL to expire (may be 24 hours)
+
+SOLUTION 1: URL Versioning ⭐ BEST PRACTICE
+- Change URL when content changes
+- Old: /static/logo.png
+- New: /static/logo.png?v=2 or /static/logo-v2.png
+- No invalidation needed (new URL = cache miss)
+
+IMPLEMENTATION:
+```
+// Build process generates versioned URLs
+<img src="/static/logo.png?v=abc123">  // Hash of file content
+
+// When file changes, hash changes
+<img src="/static/logo.png?v=def456">  // New URL, cache miss
+```
+
+TRADE-OFF:
+- ✅ No invalidation needed (simplest, fastest)
+- ✅ Instant propagation (new URL served immediately)
+- ❌ Requires build process to generate versioned URLs
+
+
+SOLUTION 2: Purge API (Active Invalidation)
+- Send purge request to CDN
+- CDN propagates to all edge locations
+- Edges delete cached file
+- Next request = cache miss, fetch from origin
+
+IMPLEMENTATION:
+```
+POST /api/v1/purge
+{
+  "urls": ["/static/logo.png"],
+  "type": "exact"  // or "prefix" or "tag"
+}
+
+// CDN propagates to all edges
+for edge in edges:
+    edge.delete("/static/logo.png")
+```
+
+PROPAGATION TIME: 30-60 seconds (depends on CDN)
+
+TRADE-OFF:
+- ✅ Works with existing URLs (no versioning needed)
+- ❌ Slow propagation (30-60 seconds)
+- ❌ Thundering herd (all edges fetch from origin simultaneously)
+
+
+SOLUTION 3: Soft Purge (Stale-While-Revalidate)
+- Mark cached content as stale (don't delete)
+- Serve stale content while fetching fresh content in background
+- Update cache with fresh content
+- Next request gets fresh content
+
+IMPLEMENTATION:
+```
+// Nginx config
+proxy_cache_use_stale updating;
+proxy_cache_background_update on;
+
+// On purge:
+1. Mark cache entry as stale
+2. Serve stale content to user (fast!)
+3. Fetch fresh content in background
+4. Update cache
+```
+
+TRADE-OFF:
+- ✅ No thundering herd (background fetch)
+- ✅ Fast response (serve stale while updating)
+- ❌ Users may see stale content briefly
+
+
+SOLUTION 4: Tag-based Purge
+- Tag content with categories
+- Purge all content with specific tag
+- Example: Tag all product images with "product:123"
+- Purge all product:123 images when product updated
+
+IMPLEMENTATION:
+```
+// Set cache tags
+Cache-Control: public, max-age=3600
+Surrogate-Key: product:123 category:electronics
+
+// Purge by tag
+POST /api/v1/purge
+{
+  "tags": ["product:123"]
+}
+
+// All content with tag "product:123" purged
+```
+
+TRADE-OFF:
+- ✅ Flexible (purge related content together)
+- ✅ Efficient (don't need to list all URLs)
+- ❌ Requires tagging infrastructure
+
+
+OUR CHOICE: URL versioning + soft purge
+- Default: URL versioning (no invalidation needed)
+- Emergency: Soft purge (for urgent fixes)
+- Bulk updates: Tag-based purge
+
+
+================================================================================
+DEEP DIVE 2: ROUTING & ANYCAST
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: How to route user to nearest edge location?
+
+SOLUTION 1: GeoDNS (Geographic DNS)
+- DNS returns IP of nearest edge based on user's location
+- Example: User in California → US-West edge IP
+- Example: User in London → EU-West edge IP
+
+IMPLEMENTATION:
+```
+// Route53 geolocation routing
+cdn.example.com:
+  - US-West: 1.2.3.4 (for users in California, Oregon, ...)
+  - US-East: 5.6.7.8 (for users in New York, Virginia, ...)
+  - EU-West: 9.10.11.12 (for users in UK, Ireland, ...)
+  - Asia: 13.14.15.16 (for users in Japan, Singapore, ...)
+```
+
+TRADE-OFF:
+- ✅ Simple, widely supported
+- ❌ DNS caching (users may be routed to wrong edge if they move)
+- ❌ Coarse-grained (country-level, not city-level)
+
+
+SOLUTION 2: Anycast IP ⭐ BETTER
+- Same IP address announced from multiple locations
+- BGP routes traffic to nearest location (network-level routing)
+- Example: 1.1.1.1 announced from 100 locations
+- User connects to 1.1.1.1 → routed to nearest location automatically
+
+IMPLEMENTATION:
+```
+// All edge locations announce same IP: 1.1.1.1
+US-West edge: BGP announce 1.1.1.1
+US-East edge: BGP announce 1.1.1.1
+EU-West edge: BGP announce 1.1.1.1
+
+// Internet routers automatically route to nearest
+User in California → 1.1.1.1 → US-West edge (fewest hops)
+User in London → 1.1.1.1 → EU-West edge (fewest hops)
+```
+
+TRADE-OFF:
+- ✅ Automatic routing (no DNS needed)
+- ✅ Fine-grained (network-level, not country-level)
+- ✅ Fast failover (if edge down, BGP reroutes automatically)
+- ❌ Requires BGP peering (complex setup)
+
+
+SOLUTION 3: HTTP Redirect
+- User connects to any edge
+- Edge checks user's location (IP geolocation)
+- If not nearest edge, redirect to nearest edge
+
+IMPLEMENTATION:
+```
+function handleRequest(request):
+    user_location = geolocate(request.ip)
+    nearest_edge = findNearestEdge(user_location)
+
+    if nearest_edge != current_edge:
+        return redirect(nearest_edge.url)
+
+    return serveContent(request)
+```
+
+TRADE-OFF:
+- ✅ Simple (no DNS/BGP needed)
+- ❌ Extra latency (redirect adds round-trip)
+- ❌ Poor user experience (visible redirect)
+
+
+OUR CHOICE: Anycast IP + GeoDNS fallback
+- Primary: Anycast (automatic, fast)
+- Fallback: GeoDNS (if Anycast not available)
+
+
+================================================================================
+DEEP DIVE 3: DDOS PROTECTION
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: Attacker sends 100M requests/sec to overwhelm system
+
+TYPES OF DDOS ATTACKS:
+
+1. VOLUMETRIC ATTACK (flood with traffic)
+   - 100M requests/sec from botnet
+   - Goal: Saturate network bandwidth
+   - Defense: Absorb at edge (CDN has massive bandwidth)
+
+2. APPLICATION LAYER ATTACK (expensive requests)
+   - Request expensive URLs (e.g., search, database queries)
+   - Goal: Exhaust server CPU/memory
+   - Defense: Rate limiting, caching
+
+3. PROTOCOL ATTACK (SYN flood, UDP flood)
+   - Exploit TCP/IP protocol weaknesses
+   - Goal: Exhaust connection table
+   - Defense: SYN cookies, connection limits
+
+
+DEFENSE 1: Rate Limiting ⭐ ESSENTIAL
+- Limit requests per IP (e.g., 100 req/sec)
+- Limit requests per URL (e.g., 10K req/sec)
+- Block IPs that exceed limits
+
+IMPLEMENTATION:
+```
+// Token bucket algorithm
+class RateLimiter:
+    def __init__(self, rate=100, burst=200):
+        self.rate = rate  // requests per second
+        self.burst = burst  // max burst
+        self.tokens = burst
+        self.last_update = now()
+
+    def allow_request(self):
+        // Refill tokens
+        elapsed = now() - self.last_update
+        self.tokens = min(self.burst, self.tokens + elapsed * self.rate)
+        self.last_update = now()
+
+        // Check if request allowed
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True
+        return False  // Rate limit exceeded
+```
+
+TRADE-OFF:
+- ✅ Effective against simple attacks
+- ❌ Can block legitimate users (if shared IP)
+
+
+DEFENSE 2: Bot Detection & Challenge
+- Detect bots (no JavaScript, no cookies, suspicious user-agent)
+- Challenge suspicious traffic (CAPTCHA, JavaScript challenge)
+- Block confirmed bots
+
+IMPLEMENTATION:
+```
+function handleRequest(request):
+    bot_score = calculateBotScore(request)
+
+    if bot_score > 0.8:  // Likely bot
+        return challenge("Solve CAPTCHA to continue")
+
+    if bot_score > 0.5:  // Suspicious
+        return challenge("JavaScript challenge")
+
+    return serveContent(request)  // Legitimate user
+```
+
+TRADE-OFF:
+- ✅ Blocks bots without blocking humans
+- ❌ Poor UX (CAPTCHA is annoying)
+
+
+DEFENSE 3: Geo-blocking
+- Block traffic from countries with high attack rate
+- Example: Block all traffic from certain countries
+
+TRADE-OFF:
+- ✅ Simple, effective
+- ❌ Blocks legitimate users from those countries
+
+
+OUR CHOICE: Multi-layered defense
+- Layer 1: Anycast (distribute attack across edges)
+- Layer 2: Rate limiting (per IP, per URL)
+- Layer 3: Bot detection (challenge suspicious traffic)
+- Layer 4: Geo-blocking (last resort)
+
+
+================================================================================
+DATA FLOWS & TRADE-OFFS
+================================================================================
+
+CACHE HIT FLOW (95% of requests):
+1. User requests /static/logo.png
+2. GeoDNS routes to nearest edge
+3. Edge checks cache → HIT
+4. Edge serves from cache (50ms)
+
+CACHE MISS FLOW (5% of requests):
+1. User requests /static/new-image.png
+2. Edge checks cache → MISS
+3. Edge fetches from origin shield
+4. Shield checks cache → MISS
+5. Shield fetches from origin (S3)
+6. Shield caches and returns to edge
+7. Edge caches and returns to user (200ms)
+
+INVALIDATION FLOW:
+1. Admin purges /static/logo.png
+2. CDN API sends purge to all edges
+3. Edges mark cache as stale (soft purge)
+4. Next request: Serve stale, fetch fresh in background
+5. Cache updated with fresh content
+
+
+================================================================================
+MONITORING & COST OPTIMIZATION
+================================================================================
+
+KEY METRICS:
+- Cache hit ratio (target: 95%+)
+- Latency (p50, p99)
+- Bandwidth (GB/sec)
+- Origin requests (should be <5% of total)
+- Error rate (4xx, 5xx)
+
+COST OPTIMIZATION:
+- Increase cache TTL (reduce origin requests)
+- Compress content (gzip, brotli)
+- Use origin shield (reduce origin load)
+- Smart routing (avoid expensive regions)
+
+TOTAL COST: ~$207.5M/month (for 10M req/sec)
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+CDN REQUEST FLOW:
+1. Client requests: GET https://cdn.example.com/image.jpg
+2. CDN checks cache, returns if hit
+3. If miss, CDN requests from origin: GET https://origin.example.com/image.jpg
+4. CDN caches and returns to client
+
+HTTP HEADERS:
+Request: If-None-Match: "abc123" (ETag)
+Response: Cache-Control: max-age=3600, ETag: "abc123", X-Cache: HIT
+
+HTTP STATUS CODES:
+200 OK, 304 Not Modified, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How does CDN work?
+A: Cache static content at edge locations, serve from nearest location
+
+Q: What is cache invalidation?
+A: Purge cached content when origin updates (via API or TTL expiration)
+
+Q: What headers control caching?
+A: Cache-Control (max-age, no-cache), ETag, Expires
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+

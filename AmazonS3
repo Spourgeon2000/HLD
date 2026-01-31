@@ -1,121 +1,860 @@
+================================================================================
+AMAZON S3 (OBJECT STORAGE) - HIGH LEVEL DESIGN
+================================================================================
+🔴 LEVEL 4 - GOOGLE/UBER HARD (Distributed Storage, Replication, Consistency)
 
-users can upload file or objects to buckets
-users can retrieve objects by key
-users can delete objects in a bucket
-users can list all the objects in the bucket
-users can create or delete buckets
-we need to have multiple version of objects
-for every objects we might have some permissions or authentication to see
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (10 key points)
+4-6 min   | Non-Functional Requirements (11 nines durability!)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Replication Strategy & Consistency
+35-40 min | Database Schema & Partitioning
+40-50 min | Data Flows (Upload, Download, Versioning)
+50-60 min | Deep Dives (Durability, Scalability, Trade-offs)
 
-NFRS
-system should be durable with 99.999999999% durability, we should not lose data
-our system should be available like 99.99% as this is a storage
-we might need consistency for read after write but eventual consistency acceptable
-i am choosing availability over consistency
-"Support billions of objects, petabytes of data, millions of requests/sec"
-latency should be low but its ok to take some time for big objects
-our system should be secure so other than required users no one can access,Role-based access control (RBAC), encryption at rest/transit
-cost should be less
-partition tolerance , system must work across network partitions
-support high throughput
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
 
-capacity estimation
-500m users , suppose each user uploads 1 file per day
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
 
-500m per day = 0.5 billion per day
+1. BUCKET OPERATIONS
+   - Create bucket (globally unique name)
+   - Delete bucket (must be empty)
+   - List all buckets for a user
 
-suppose each user downloads 5 per day ,
-writes :- 500M*5 = 2.5billion downloads / day
+2. OBJECT OPERATIONS ⭐ CORE
+   - Upload object (PUT) - up to 5TB per object
+   - Download object (GET) - by bucket + key
+   - Delete object (DELETE)
+   - List objects in bucket (with pagination)
+   - Copy object (within or across buckets)
 
-total requests per day = 3 billion
-requests per second = 30k request per second almost
-peak we can say it as 80K
+3. VERSIONING
+   - Enable versioning on bucket
+   - Store multiple versions of same object
+   - Retrieve specific version by version ID
+   - Delete specific version (permanent)
+   - Delete marker (soft delete)
 
-storage
-0.5 billions per day * 1 MB = 0.5 billion mb = 0.5 pb per day
-for 5 yeats = 0.5*365*5 = 900pb almost equal to 1 exabytes
-with replication = 3 exabytes
+4. PERMISSIONS & ACCESS CONTROL
+   - Bucket-level permissions (public/private)
+   - Object-level permissions (ACLs)
+   - IAM policies (role-based access control)
+   - Pre-signed URLs (temporary access)
 
-bandwidth
-0.5 billion uploads per day * 1 mb /86400 ~ 6Gb per second
-download band width = 30gb per second
-total bandwidth = 36 gb per second
-peak = 72 gb per second
+5. METADATA
+   - Store custom metadata with objects
+   - System metadata (size, last modified, content-type)
+   - Tags for organization and billing
 
-we will have load balancer first then we will authenticate user this is different service
-
-loadbalancer -> authentocation of user and then we will give token
-loadbalancer -> we will check what are the permissions of users and if he has only read access , he can just read
-and if he has both read and write access then he can read and write
-
-so loadbalancer :- every write requests and read requests is going to the service
-we can keep one different microservice for this
-
-loadbalancer -> permission service
-loadbalancer -> read and write service of objects
-we willl have multiple instances of it
-
-this will connect to storage service which will connect to actual storage
-
-for storing we need to have one storage we can just use blob storage of azure
-we will create bucket as folders and then we will add the keys to it key is file name and
-we will upload action daya in that key file , so we can store folfer also inside each bucket
-
-we might need replication and we can do primary leader replication , immediate write we will direct to primary db
-and remaining we can direct to replicated nodes
-
-and also we have multi version of objects rigth we can do like this for every object win each bucket we can have folder
-and then in that folder we will add v1 , v2 , ..... v100 like that , we can give all the versions
-we need to partition the data also so we can have multiple nodes and each node will have some part of data becuase our
-writes are higher and one single node will not be able to handle this much of load
-
-our access patterns is to fetch data so we can use object key as partiton data ,
-
-if user needs all the objects created by him like , then this is some different use case
-we can have some objcct meta data seperate which consists of this data and we can use userId as index there
-and when he wants to downoad then we can redirect to above storage
+6. MULTIPART UPLOAD
+   - Upload large files in parts (>100MB)
+   - Resume failed uploads
+   - Parallel upload of parts
 
 
-so we have 3 services and one storage
-one for authentication
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
 
-DATA REPLICATION (for 11 nines durability):
-- Store 3 copies of each object
-- Across different availability zones
-- Synchronous replication (all 3 copies before ACK)
-- NOT primary-leader (that's for databases)
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
 
-METADATA REPLICATION:
-- Use database's built-in replication
-- Eventual consistency is OK for metadata
+1. DURABILITY: 99.999999999% (11 nines) - virtually no data loss
+2. AVAILABILITY: 99.99% (four nines) - max 52 min downtime/year
+3. CONSISTENCY: Read-after-write for new objects, Eventual for updates
+4. SCALABILITY: Billions of objects, exabytes of data, millions of requests/sec
+5. LATENCY: <100ms for metadata ops, <1s for small objects (<1MB)
+6. THROUGHPUT: 100 Gbps per client (network limit)
+7. SECURITY: Encryption at rest (AES-256), in transit (TLS 1.3), RBAC
+8. COST: Optimize for storage cost (tiered storage)
+9. PARTITION TOLERANCE: System works across network partitions
+10. GEOGRAPHIC DISTRIBUTION: Multi-region replication
 
-VERSIONING:
-- Store version in metadata, not folder structure
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 500M users
+- Each user uploads 1 file/day (average size: 1MB)
+- Each user downloads 5 files/day
+- Total objects: 100 billion (accumulated over years)
+
+TRAFFIC:
+- Uploads: 500M/day = 5.8K requests/sec
+- Downloads: 2.5B/day = 29K requests/sec
+- Total requests: 3B/day = 35K requests/sec
+- Peak (3x): 105K requests/sec
+
+STORAGE:
+- Daily uploads: 500M × 1MB = 500 TB/day
+- Yearly: 500 TB × 365 = 182.5 PB/year
+- 5 years: 912.5 PB ≈ 1 EB (exabyte)
+- With 3x replication: 3 EB
+- With versioning (2x avg): 6 EB total
+
+BANDWIDTH:
+- Upload: 500M × 1MB / 86400 = 5.8 GB/sec = 46 Gbps
+- Download: 2.5B × 1MB / 86400 = 29 GB/sec = 232 Gbps
+- Total: 278 Gbps
+- Peak: 834 Gbps
+
+METADATA:
+- 100B objects × 1KB metadata = 100 TB
+- With indexes: ~300 TB
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+                    ┌──────────────┐
+                    │    Client    │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Auth Service  │  │ API Service   │  │ Metadata      │
+│ (IAM)         │  │ (Upload/      │  │ Service       │
+│               │  │  Download)    │  │               │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        │                  │                  ▼
+        │                  │          ┌───────────────┐
+        │                  │          │  MetadataDB   │
+        │                  │          │ (PostgreSQL)  │
+        │                  │          └───────────────┘
+        │                  │
+        │                  ▼
+        │          ┌───────────────┐
+        │          │ Storage       │
+        │          │ Coordinator   │
+        │          └───────┬───────┘
+        │                  │
+        │                  ▼
+        │          ┌───────────────────────────────┐
+        │          │   Consistent Hashing Ring     │
+        │          │   (Determines data nodes)     │
+        │          └───────┬───────────────────────┘
+        │                  │
+        │     ┌────────────┼────────────┐
+        │     │            │            │
+        │     ▼            ▼            ▼
+        │  ┌─────────┐ ┌─────────┐ ┌─────────┐
+        │  │ Data    │ │ Data    │ │ Data    │
+        │  │ Node 1  │ │ Node 2  │ │ Node N  │
+        │  │ (10TB)  │ │ (10TB)  │ │ (10TB)  │
+        │  └─────────┘ └─────────┘ └─────────┘
+        │       │            │            │
+        │       └────────────┼────────────┘
+        │                    │
+        │                    ▼
+        │          ┌───────────────┐
+        │          │  Replication  │
+        │          │  Manager      │
+        │          │  (3 copies)   │
+        │          └───────────────┘
+        │
+        └──────────────────────────────────────┐
+                                               │
+          ┌────────────────────────────────────┘
+          │
+          ▼
+┌─────────────────────────────────────────────┐
+│  Supporting Services                        │
+├─────────────────────────────────────────────┤
+│  • Permission Service (ACL, IAM policies)   │
+│  • Versioning Service (Version management)  │
+│  • Lifecycle Service (Tiered storage)       │
+│  • Analytics Service (Usage metrics)        │
+│  • Monitoring Service (Health checks)       │
+└─────────────────────────────────────────────┘
+
+
+================================================================================
+CORE SERVICES
+================================================================================
+
+1. AUTH SERVICE (IAM)
+   - Authenticate users (API keys, IAM roles)
+   - Validate permissions (bucket/object ACLs)
+   - Generate pre-signed URLs (temporary access)
+   - Rate limiting per user
+
+2. API SERVICE
+   - Handle PUT/GET/DELETE/LIST requests
+   - Multipart upload management
+   - Stream large objects (chunked transfer)
+   - Request validation
+
+3. METADATA SERVICE ⭐ CRITICAL
+   - Store object metadata (bucket, key, size, version, location)
+   - Track object versions
+   - Manage bucket configurations
+   - Fast lookups (indexed by bucket + key)
+
+4. STORAGE COORDINATOR
+   - Determine which data nodes to use (consistent hashing)
+   - Coordinate replication (3 copies)
+   - Handle node failures (re-replicate)
+   - Load balancing across data nodes
+
+5. DATA NODES
+   - Store actual object data on disk
+   - Each node: 10-100 TB capacity
+   - Commodity hardware (cost-effective)
+   - Local file system (ext4/XFS)
+   - Heartbeat to coordinator every 30s
+
+6. REPLICATION MANAGER
+   - Ensure 3 copies of each object
+   - Cross-AZ replication (durability)
+   - Detect and repair missing replicas
+   - Asynchronous replication for performance
+
+
+================================================================================
+DATA REPLICATION STRATEGY (11 NINES DURABILITY)
+================================================================================
+
+📌 HOW TO ACHIEVE 99.999999999% DURABILITY?
+================================================================================
+
+STRATEGY: Store 3 copies across different availability zones
+
+REPLICATION FLOW:
+1. Client uploads object
+2. Storage Coordinator selects 3 data nodes (different AZs)
+3. Write to all 3 nodes in parallel
+4. Wait for all 3 ACKs (synchronous replication)
+5. Return success to client only after all 3 copies written
+
+WHY 3 COPIES?
+- Probability of single disk failure: 0.01/year (1%)
+- Probability of 3 disks failing simultaneously: (0.01)³ = 0.000001
+- With monitoring and repair: 99.999999999% durability
+
+CROSS-AZ REPLICATION:
+- AZ 1: Primary copy
+- AZ 2: Replica 1
+- AZ 3: Replica 2
+- If entire AZ fails, data still available
+
+REPAIR MECHANISM:
+- Monitor data nodes every 30s
+- If node fails, detect missing replicas
+- Re-replicate from remaining copies
+- Target: Repair within 1 hour
+
+
+================================================================================
+VERSIONING IMPLEMENTATION
+================================================================================
+
+METADATA STRUCTURE:
 - Object key: bucket/objectKey
-- Storage: bucket/objectKey/versionId (UUID)
+- Storage path: /data/{bucketId}/{objectKey}/{versionId}
 - Metadata tracks: objectKey → [v1_id, v2_id, v3_id]
-- Latest version is default
+- Latest version is default (no version ID in request)
 
-PARTITIONING STRATEGY:
-- Hash(bucketId + objectKey) % N nodes
-- Consistent hashing to minimize rebalancing
-- Each node handles ~1/N of data
-- Example: 1000 nodes, each handles 3 TB
+EXAMPLE:
+- Upload file.txt (version 1): versionId = uuid-1
+- Update file.txt (version 2): versionId = uuid-2
+- Update file.txt (version 3): versionId = uuid-3
 
-DATA STORAGE:
-- Custom distributed file system
-- Each data node: commodity hardware with disks
-- Store objects as files: /data/{bucketId}/{objectKey}/{versionId}
-- Use ext4/XFS file system
-- Each node: 10-100 TB capacity
+METADATA:
+{
+  "bucket": "my-bucket",
+  "key": "file.txt",
+  "versions": [
+    {"versionId": "uuid-3", "size": 1024, "timestamp": "2026-01-31T10:00:00Z", "isLatest": true},
+    {"versionId": "uuid-2", "size": 512, "timestamp": "2026-01-30T10:00:00Z", "isLatest": false},
+    {"versionId": "uuid-1", "size": 256, "timestamp": "2026-01-29T10:00:00Z", "isLatest": false}
+  ]
+}
 
-CLIENT → Load Balancer → Auth Service → Permission Check
-  → Metadata Service (create entry)
-  → Upload Service → Data Nodes (3 replicas)
-  → Metadata Service (update status: COMPLETE)
-  → Return success to client
+DELETE BEHAVIOR:
+- DELETE without version ID: Add delete marker (soft delete)
+- DELETE with version ID: Permanent delete
+- GET after soft delete: 404 Not Found
+- GET specific version: Returns that version
 
-CLIENT → Load Balancer → Auth Service → Permission Check
-    → Metadata Service (get object location)
-    → Download Service → Data Node
-    → Stream data to client
+
+================================================================================
+PARTITIONING STRATEGY
+================================================================================
+
+CONSISTENT HASHING:
+- Hash function: MD5(bucketId + objectKey) → 128-bit hash
+- Hash ring: 0 to 2^128
+- Each data node assigned position on ring
+- Object stored on next 3 nodes clockwise
+
+EXAMPLE:
+- 1000 data nodes on ring
+- Object hash: 12345
+- Nodes at positions: 12400, 12500, 12600
+- Store on these 3 nodes
+
+BENEFITS:
+- Even distribution of data
+- Minimal rebalancing when nodes added/removed
+- Only 1/N of data moves when adding node
+
+VIRTUAL NODES:
+- Each physical node has 100 virtual nodes
+- Better load balancing
+- Smoother rebalancing
+
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+TABLE: users
+--------------------------------------------------------------------------------
+userId          UUID PRIMARY KEY
+userName        VARCHAR(255) UNIQUE NOT NULL
+email           VARCHAR(255) UNIQUE NOT NULL
+createdAt       TIMESTAMP DEFAULT NOW()
+accessKeyId     VARCHAR(255) UNIQUE (for API access)
+secretAccessKey VARCHAR(255) ENCRYPTED
+
+INDEXES:
+- PRIMARY KEY (userId)
+- UNIQUE (userName)
+- UNIQUE (email)
+
+
+TABLE: buckets
+--------------------------------------------------------------------------------
+bucketId        UUID PRIMARY KEY
+bucketName      VARCHAR(255) UNIQUE NOT NULL (globally unique)
+userId          UUID FOREIGN KEY REFERENCES users(userId)
+region          VARCHAR(50) (e.g., us-east-1)
+versioningEnabled BOOLEAN DEFAULT FALSE
+createdAt       TIMESTAMP DEFAULT NOW()
+isPublic        BOOLEAN DEFAULT FALSE
+lifecyclePolicy JSON (for tiered storage)
+
+INDEXES:
+- PRIMARY KEY (bucketId)
+- UNIQUE (bucketName)
+- INDEX (userId, createdAt) - for listing user's buckets
+
+
+TABLE: objects
+--------------------------------------------------------------------------------
+objectId        UUID PRIMARY KEY
+bucketId        UUID FOREIGN KEY REFERENCES buckets(bucketId)
+objectKey       VARCHAR(1024) NOT NULL (file path)
+versionId       UUID NOT NULL (unique per version)
+size            BIGINT (bytes)
+contentType     VARCHAR(255) (e.g., image/jpeg)
+createdAt       TIMESTAMP DEFAULT NOW()
+lastModified    TIMESTAMP DEFAULT NOW()
+isLatest        BOOLEAN DEFAULT TRUE
+isDeleted       BOOLEAN DEFAULT FALSE (delete marker)
+storageClass    VARCHAR(50) (STANDARD, GLACIER, etc.)
+etag            VARCHAR(255) (MD5 hash for integrity)
+metadata        JSON (custom user metadata)
+dataNodeIds     JSON ARRAY (e.g., ["node-1", "node-2", "node-3"])
+uploadStatus    VARCHAR(50) (PENDING, COMPLETE, FAILED)
+
+INDEXES:
+- PRIMARY KEY (objectId)
+- UNIQUE (bucketId, objectKey, versionId)
+- INDEX (bucketId, objectKey, isLatest) - for getting latest version
+- INDEX (bucketId, isDeleted) - for listing objects
+- INDEX (versionId) - for version-specific queries
+
+
+TABLE: multipart_uploads
+--------------------------------------------------------------------------------
+uploadId        UUID PRIMARY KEY
+bucketId        UUID FOREIGN KEY REFERENCES buckets(bucketId)
+objectKey       VARCHAR(1024) NOT NULL
+initiatedAt     TIMESTAMP DEFAULT NOW()
+expiresAt       TIMESTAMP (auto-cleanup after 7 days)
+parts           JSON ARRAY (e.g., [{"partNumber": 1, "etag": "...", "size": 1024}])
+status          VARCHAR(50) (IN_PROGRESS, COMPLETE, ABORTED)
+
+INDEXES:
+- PRIMARY KEY (uploadId)
+- INDEX (bucketId, objectKey) - for listing in-progress uploads
+
+
+TABLE: permissions (ACLs)
+--------------------------------------------------------------------------------
+permissionId    UUID PRIMARY KEY
+resourceType    VARCHAR(50) (BUCKET or OBJECT)
+resourceId      UUID (bucketId or objectId)
+granteeType     VARCHAR(50) (USER, GROUP, PUBLIC)
+granteeId       UUID (userId or groupId, NULL for PUBLIC)
+permission      VARCHAR(50) (READ, WRITE, FULL_CONTROL)
+createdAt       TIMESTAMP DEFAULT NOW()
+
+INDEXES:
+- PRIMARY KEY (permissionId)
+- INDEX (resourceType, resourceId) - for checking permissions
+- INDEX (granteeId) - for listing user's permissions
+
+
+PARTITIONING:
+- Partition objects table by bucketId (hash partitioning)
+- Each partition: ~10M objects
+- Total partitions: 10,000 (for 100B objects)
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+📌 UPLOAD FLOW (PUT Object)
+================================================================================
+
+STEP 1: Client initiates upload
+- POST /buckets/{bucketName}/objects/{objectKey}
+- Headers: Content-Type, Content-Length, x-amz-metadata-*
+
+STEP 2: Load Balancer → Auth Service
+- Validate API key / IAM credentials
+- Check user has WRITE permission on bucket
+
+STEP 3: Auth Service → Metadata Service
+- Create metadata entry (status: PENDING)
+- Generate versionId (UUID)
+- Return uploadId to client
+
+STEP 4: Client → API Service
+- Stream object data (chunked transfer encoding)
+- Calculate MD5 hash (for integrity)
+
+STEP 5: API Service → Storage Coordinator
+- Request 3 data nodes (consistent hashing)
+- Coordinator returns: [node-1, node-2, node-3]
+
+STEP 6: API Service → Data Nodes (parallel)
+- Write to all 3 nodes simultaneously
+- Each node stores: /data/{bucketId}/{objectKey}/{versionId}
+- Wait for all 3 ACKs
+
+STEP 7: API Service → Metadata Service
+- Update metadata (status: COMPLETE, dataNodeIds: [node-1, node-2, node-3])
+- Set isLatest = TRUE for this version
+- Set isLatest = FALSE for previous version
+
+STEP 8: Return success to client
+- HTTP 200 OK
+- Headers: ETag (MD5 hash), x-amz-version-id
+
+LATENCY: ~500ms for 1MB object (network + 3x replication)
+
+
+📌 DOWNLOAD FLOW (GET Object)
+================================================================================
+
+STEP 1: Client requests object
+- GET /buckets/{bucketName}/objects/{objectKey}
+- Optional: ?versionId=uuid (for specific version)
+
+STEP 2: Load Balancer → Auth Service
+- Validate API key / IAM credentials
+- Check user has READ permission on bucket/object
+
+STEP 3: Auth Service → Metadata Service
+- Query: SELECT * FROM objects WHERE bucketId = ? AND objectKey = ? AND isLatest = TRUE
+- If versionId specified: WHERE versionId = ?
+- Return: dataNodeIds, size, contentType, etag
+
+STEP 4: Metadata Service → API Service
+- Return object metadata + data node locations
+
+STEP 5: API Service → Data Node (pick closest)
+- Request object from one of 3 replicas
+- Prefer node in same AZ (lower latency)
+- Fallback to other replicas if node unavailable
+
+STEP 6: Data Node → API Service
+- Stream object data (chunked transfer encoding)
+- Calculate MD5 hash (verify integrity)
+
+STEP 7: API Service → Client
+- Stream data to client
+- Headers: Content-Type, Content-Length, ETag, x-amz-version-id
+
+LATENCY: ~100ms for 1MB object (metadata lookup + data transfer)
+
+
+📌 MULTIPART UPLOAD FLOW (Large Objects >100MB)
+================================================================================
+
+STEP 1: Initiate multipart upload
+- POST /buckets/{bucketName}/objects/{objectKey}?uploads
+- Response: uploadId
+
+STEP 2: Upload parts (parallel)
+- PUT /buckets/{bucketName}/objects/{objectKey}?uploadId={uploadId}&partNumber=1
+- PUT /buckets/{bucketName}/objects/{objectKey}?uploadId={uploadId}&partNumber=2
+- ...
+- Each part: 5MB to 5GB
+- Client can upload parts in parallel (10x faster)
+
+STEP 3: Complete multipart upload
+- POST /buckets/{bucketName}/objects/{objectKey}?uploadId={uploadId}
+- Body: List of part numbers + ETags
+- Server concatenates parts into single object
+- Creates final metadata entry
+
+STEP 4: Cleanup
+- Delete individual parts
+- Mark multipart upload as COMPLETE
+
+BENEFITS:
+- Resume failed uploads (re-upload only failed parts)
+- Parallel uploads (10x faster for large files)
+- Network resilience (retry individual parts)
+
+
+
+================================================================================
+DEEP DIVE: HOW TO ACHIEVE 11 NINES DURABILITY?
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+QUESTION: How does S3 achieve 99.999999999% durability?
+
+ANSWER: Multi-layered approach
+
+LAYER 1: Triple Replication
+- Store 3 copies of each object
+- Across 3 different availability zones
+- Synchronous replication (all 3 ACKs before success)
+- Probability of losing all 3 copies: (0.01)³ = 0.000001
+
+LAYER 2: Continuous Monitoring
+- Health check every 30 seconds
+- Detect failed nodes immediately
+- Auto-repair within 1 hour
+- Re-replicate from remaining copies
+
+LAYER 3: Checksums (Data Integrity)
+- Calculate MD5 hash on upload
+- Store ETag in metadata
+- Verify hash on download
+- Detect bit rot / corruption
+
+LAYER 4: Erasure Coding (Advanced)
+- Instead of 3x replication, use erasure coding
+- Example: 10 data chunks + 4 parity chunks
+- Can lose any 4 chunks and still recover
+- Storage overhead: 1.4x (vs 3x for replication)
+- Trade-off: Higher CPU cost for encoding/decoding
+
+LAYER 5: Cross-Region Replication (Optional)
+- Replicate to different geographic region
+- Protects against regional disasters
+- Asynchronous replication (eventual consistency)
+
+MATH:
+- Annual failure rate of single disk: 1% (AFR)
+- Probability of 3 disks failing simultaneously: (0.01)³ = 0.000001
+- With monitoring and repair (MTTR = 1 hour):
+  - Probability of losing data: 0.000001 × (1 hour / 8760 hours) = 0.00000000011
+  - Durability: 1 - 0.00000000011 = 99.999999989% ≈ 11 nines
+
+
+================================================================================
+DEEP DIVE: CONSISTENCY MODEL
+================================================================================
+
+READ-AFTER-WRITE CONSISTENCY (for new objects):
+- PUT new object → immediate GET returns latest version
+- Implementation: Synchronous replication to all 3 nodes
+- Client gets success only after all 3 copies written
+
+EVENTUAL CONSISTENCY (for updates):
+- PUT update to existing object → GET might return old version briefly
+- Why? Metadata update takes time to propagate
+- Typically consistent within 1 second
+
+EXAMPLE:
+1. Client uploads file.txt (version 1)
+2. All 3 replicas written
+3. Metadata updated (isLatest = TRUE for v1)
+4. Client immediately GETs file.txt → Returns v1 ✅
+
+5. Client updates file.txt (version 2)
+6. All 3 replicas written
+7. Metadata update in progress...
+8. Client immediately GETs file.txt → Might return v1 ❌ (for ~100ms)
+9. Metadata update complete
+10. Client GETs file.txt → Returns v2 ✅
+
+TRADE-OFF:
+- Strong consistency: Higher latency (wait for metadata propagation)
+- Eventual consistency: Lower latency (acceptable for most use cases)
+
+
+================================================================================
+DEEP DIVE: HOW TO HANDLE NODE FAILURES?
+================================================================================
+
+SCENARIO: Data node crashes
+
+STEP 1: Detection
+- Storage Coordinator expects heartbeat every 30s
+- If no heartbeat for 90s → Mark node as FAILED
+
+STEP 2: Identify affected objects
+- Query metadata: SELECT * FROM objects WHERE dataNodeIds CONTAINS 'failed-node-id'
+- Example: 1M objects affected
+
+STEP 3: Re-replication
+- For each affected object:
+  - Read from one of remaining 2 replicas
+  - Write to new data node (consistent hashing)
+  - Update metadata (replace failed node ID with new node ID)
+- Parallel processing: 100 workers
+- Time to repair: 1M objects × 100KB / 100 workers / 100 MB/s = ~17 minutes
+
+STEP 4: Verification
+- Verify checksums (ETag) after re-replication
+- Ensure all objects have 3 healthy replicas
+
+PRIORITY:
+- Objects with only 1 replica left: CRITICAL (re-replicate immediately)
+- Objects with 2 replicas left: HIGH (re-replicate within 1 hour)
+- Objects with 3+ replicas: LOW (no action needed)
+
+
+================================================================================
+DEEP DIVE: SCALABILITY OPTIMIZATIONS
+================================================================================
+
+1. METADATA CACHING
+   - Cache hot metadata in Redis (20% most accessed objects)
+   - TTL: 1 hour
+   - Cache hit ratio: 80%
+   - Reduces database load by 80%
+
+2. CONNECTION POOLING
+   - Each API server: 100 connections to metadata DB
+   - 1000 API servers: 100K total connections
+   - Use PgBouncer for connection pooling
+
+3. READ REPLICAS
+   - 10 read replicas for metadata DB
+   - Route GET requests to replicas
+   - Route PUT/DELETE to primary
+   - Reduces primary DB load by 90%
+
+4. SHARDING
+   - Shard metadata DB by bucketId
+   - 100 shards (each handles 1B objects)
+   - Parallel queries across shards
+
+5. ASYNC OPERATIONS
+   - Versioning cleanup: Async job (delete old versions)
+   - Lifecycle policies: Async job (move to Glacier)
+   - Analytics: Async job (usage metrics)
+
+6. RATE LIMITING
+   - Per user: 1000 requests/sec
+   - Per bucket: 5000 requests/sec
+   - Prevents abuse and ensures fair usage
+
+
+================================================================================
+DEEP DIVE: COST OPTIMIZATION
+================================================================================
+
+TIERED STORAGE:
+- STANDARD: Frequently accessed (hot data) - $0.023/GB/month
+- INFREQUENT ACCESS: Accessed <1/month - $0.0125/GB/month
+- GLACIER: Archival (cold data) - $0.004/GB/month
+- DEEP ARCHIVE: Long-term archival - $0.00099/GB/month
+
+LIFECYCLE POLICIES:
+- Auto-transition objects to cheaper tiers
+- Example: Move to GLACIER after 90 days of no access
+- Example: Delete old versions after 1 year
+
+COMPRESSION:
+- Compress objects before storage (gzip)
+- Reduces storage cost by 50-70%
+- Trade-off: CPU cost for compression/decompression
+
+ERASURE CODING:
+- Instead of 3x replication (300% overhead)
+- Use erasure coding (140% overhead)
+- Saves 53% storage cost
+- Trade-off: Higher CPU cost, slower recovery
+
+
+================================================================================
+TRADE-OFFS & DESIGN DECISIONS
+================================================================================
+
+1. REPLICATION vs ERASURE CODING
+   ✅ Chosen: Replication (for hot data)
+   - Reason: Lower latency, simpler implementation
+   - Trade-off: Higher storage cost (3x vs 1.4x)
+   - Use erasure coding for cold data (Glacier)
+
+2. SYNCHRONOUS vs ASYNCHRONOUS REPLICATION
+   ✅ Chosen: Synchronous (for durability)
+   - Reason: 11 nines durability requirement
+   - Trade-off: Higher latency (~500ms vs ~100ms)
+
+3. STRONG vs EVENTUAL CONSISTENCY
+   ✅ Chosen: Hybrid (read-after-write for new, eventual for updates)
+   - Reason: Balance between consistency and performance
+   - Trade-off: Complexity in implementation
+
+4. CUSTOM FILE SYSTEM vs EXISTING (HDFS, Ceph)
+   ✅ Chosen: Custom (for S3-like systems)
+   - Reason: Full control, optimized for object storage
+   - Trade-off: Higher development cost
+   - Alternative: Use Ceph (open-source object storage)
+
+5. SINGLE REGION vs MULTI-REGION
+   ✅ Chosen: Multi-region (optional)
+   - Reason: Disaster recovery, lower latency for global users
+   - Trade-off: Higher cost, complexity
+
+
+================================================================================
+MONITORING & OBSERVABILITY
+================================================================================
+
+KEY METRICS:
+- Request rate (PUT/GET/DELETE/LIST)
+- Latency (p50, p95, p99)
+- Error rate (4xx, 5xx)
+- Durability (% of objects with 3 healthy replicas)
+- Availability (% of successful requests)
+- Storage utilization (% of capacity used)
+- Replication lag (time to replicate to all 3 nodes)
+
+ALERTS:
+- Durability < 99.999999999% (CRITICAL)
+- Availability < 99.99% (HIGH)
+- Latency p99 > 1s (MEDIUM)
+- Error rate > 1% (HIGH)
+- Node failure (HIGH)
+- Replication lag > 10s (MEDIUM)
+
+DASHBOARDS:
+- Real-time request rate
+- Latency distribution
+- Error rate trends
+- Storage utilization by tier
+- Data node health
+
+
+================================================================================
+CAPACITY PLANNING
+================================================================================
+
+COMPUTE:
+- API servers: 1000 instances (c5.2xlarge) - $500K/month
+- Storage Coordinators: 100 instances (c5.xlarge) - $50K/month
+- Metadata DB: 100 shards (r5.4xlarge) - $300K/month
+- Total: ~$850K/month
+
+STORAGE:
+- Data nodes: 10,000 nodes × 10 TB = 100 PB raw
+- With 3x replication: 300 PB usable
+- Cost: $0.023/GB/month × 300 PB = $7M/month
+- With tiered storage (50% Glacier): $4M/month
+
+NETWORK:
+- Bandwidth: 834 Gbps peak
+- Cost: $0.09/GB × 29 GB/sec × 86400 sec/day × 30 days = $6.7M/month
+
+TOTAL COST: ~$11.5M/month for 500M users
+
+
+================================================================================
+ADVANCED TOPICS (BONUS)
+================================================================================
+
+1. OBJECT LOCKING
+   - Prevent accidental deletion
+   - Compliance mode: Cannot delete even by admin
+   - Governance mode: Can delete with special permission
+
+2. CROSS-REGION REPLICATION
+   - Async replication to another region
+   - For disaster recovery
+   - Eventual consistency (typically <1 minute)
+
+3. EVENT NOTIFICATIONS
+   - Trigger Lambda function on object upload
+   - Use cases: Image resizing, video transcoding
+   - Implementation: Kafka topic for events
+
+4. PRESIGNED URLS
+   - Temporary access to private objects
+   - Signed with secret key + expiration time
+   - Use case: Share files without making bucket public
+
+5. OBJECT TAGGING
+   - Add key-value tags to objects
+   - Use for organization, billing, lifecycle policies
+   - Example: {env: production, team: backend}
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. UPLOAD OBJECT
+PUT /bucket-name/object-key
+Content-Type: image/jpeg
+Authorization: AWS4-HMAC-SHA256 ...
+<binary data>
+Response (200): ETag: "abc123def456"
+
+2. DOWNLOAD OBJECT
+GET /bucket-name/object-key
+Response (200): <binary data>
+
+3. LIST OBJECTS
+GET /bucket-name?prefix=photos/&max-keys=1000
+Response (200): {"objects": [...], "next_marker": "xyz"}
+
+4. DELETE OBJECT
+DELETE /bucket-name/object-key
+Response (204)
+
+HTTP STATUS CODES:
+200 OK, 204 No Content, 403 Forbidden, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you ensure durability?
+A: Replicate across 3+ availability zones, 99.999999999% (11 nines) durability
+
+Q: What is multipart upload?
+A: Split large files into parts (5MB-5GB each), upload in parallel, combine
+
+Q: What API endpoints?
+A: PUT /{bucket}/{key}, GET /{bucket}/{key}, DELETE /{bucket}/{key}
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

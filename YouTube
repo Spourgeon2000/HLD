@@ -1,0 +1,823 @@
+================================================================================
+YOUTUBE - VIDEO STREAMING PLATFORM
+================================================================================
+🟡 LEVEL 2 - MEDIUM (Video processing, CDN, recommendations)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Upload, Stream, Search)
+4-6 min   | Non-Functional Requirements (Low latency, High availability)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: Video Upload & Processing
+35-45 min | Deep Dive: Video Streaming (Adaptive Bitrate)
+45-50 min | Deep Dive: Recommendations
+50-55 min | Data Flows
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build video streaming platform like YouTube
+- Users upload videos (up to 10 GB)
+- Users watch videos (stream, not download)
+- Adaptive bitrate streaming (adjust quality based on bandwidth)
+- Recommendations (suggested videos)
+- Handle 2B users, 500M hours watched/day
+
+REAL-WORLD EXAMPLES:
+- YouTube: 2.7B users, 1B hours watched/day
+- TikTok: 1B users
+- Netflix: 250M users
+- Twitch: 140M users
+
+KEY CHALLENGES:
+1. VIDEO PROCESSING: Transcode to multiple formats/resolutions
+2. STORAGE: 500 hours uploaded/min = 30TB/hour
+3. STREAMING: Adaptive bitrate (1080p, 720p, 480p, 360p)
+4. CDN: Serve videos globally with low latency
+5. RECOMMENDATIONS: Suggest relevant videos
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. VIDEO UPLOAD ⭐ CORE
+   - Upload videos (up to 10 GB)
+   - Add title, description, tags
+   - Set privacy (public, unlisted, private)
+   - Transcode to multiple resolutions
+
+2. VIDEO STREAMING
+   - Stream videos (not download)
+   - Adaptive bitrate streaming (HLS, DASH)
+   - Seek to any position
+   - Playback speed control
+
+3. SOCIAL FEATURES
+   - Like/dislike videos
+   - Comment on videos
+   - Subscribe to channels
+   - View count
+
+4. SEARCH & DISCOVERY
+   - Search videos by keyword
+   - Trending videos
+   - Recommended videos
+   - Playlists
+
+5. ANALYTICS
+   - View count, watch time
+   - Audience retention (% who watch full video)
+   - Traffic sources
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+1. AVAILABILITY: 99.9% uptime
+2. LATENCY: Video starts in <2 seconds, Seek <1 second
+3. CONSISTENCY: Eventual consistency (view count can be slightly stale)
+4. SCALABILITY: 2B users, 500M hours watched/day
+5. DURABILITY: Never lose videos (11 nines)
+6. BANDWIDTH: Optimize delivery (CDN, compression)
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 2B users
+- 5% active daily (100M users)
+- Each active user: 1 hour watched/day, 1 video uploaded/week
+- Average video: 10 minutes, 100 MB
+
+TRAFFIC:
+- Videos uploaded/day: 2B users × 1 video/week / 7 = 285M videos/week = 40M videos/day
+- Videos uploaded/sec: 40M / 86400 = 463 videos/sec
+- Hours watched/day: 100M users × 1 hour = 100M hours/day
+- Hours watched/sec: 100M / 86400 = 1.2K hours/sec = 7.2K videos/sec (10 min each)
+
+STORAGE:
+- Videos/day: 40M videos × 100 MB = 4 PB/day
+- With 4 resolutions (1080p, 720p, 480p, 360p): 4 PB × 4 = 16 PB/day
+- Videos/year: 16 PB × 365 = 5.8 EB/year (exabytes!)
+
+BANDWIDTH:
+- Upload: 463 videos/sec × 100 MB = 46.3 GB/sec = 370 Gbps
+- Download (streaming): 7.2K videos/sec × 50 MB (average) = 360 GB/sec = 2.88 Tbps
+- With CDN (95% cache hit): 144 Gbps
+
+COST:
+- Storage: 5.8 EB/year × $23/TB/month = $133M/month (!)
+- Bandwidth: 144 Gbps × $0.05/GB (CDN) = $2.5M/month
+- Servers: 1000 instances (c5.2xlarge) - $300K/month
+- CDN: $10M/month
+- Total: ~$145M/month
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+HIGH-LEVEL ARCHITECTURE:
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    │  (Web/Mobile)│
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   CDN (CloudFront)     │
+              │   (Serve videos)       │
+              └────────────┬───────────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+
+
+
+COMPONENTS:
+1. CDN: Serve videos globally (low latency)
+2. API Service: Handle requests (upload, metadata, search)
+3. PostgreSQL: Store metadata (videos, users, comments)
+4. S3: Store videos (original + transcoded versions)
+5. Kafka: Event stream (new video, new view)
+6. Transcoding Workers: Convert videos to multiple formats
+7. ElasticSearch: Search videos
+
+
+================================================================================
+DEEP DIVE 1: VIDEO UPLOAD & PROCESSING
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: User uploads 10 GB video. How to process efficiently?
+
+UPLOAD FLOW:
+1. User uploads video (10 GB)
+2. API service generates upload URL (S3 presigned URL)
+3. User uploads directly to S3 (bypass API server)
+4. S3 triggers event (video uploaded)
+5. Kafka receives event
+6. Transcoding worker picks up job
+7. Worker transcodes to multiple resolutions
+8. Worker uploads transcoded videos to S3
+9. Worker updates metadata (status='READY')
+
+```
+function uploadVideo(userId, videoFile, metadata):
+    videoId = generateId()
+
+    // Generate presigned URL for direct S3 upload
+    uploadUrl = s3.generatePresignedUrl(f"videos/{videoId}/original.mp4", expiration=3600)
+
+    // Store metadata (status='UPLOADING')
+    db.insert("INSERT INTO videos (video_id, user_id, title, description, status) VALUES (?, ?, ?, ?, 'UPLOADING')",
+              videoId, userId, metadata.title, metadata.description)
+
+    return {videoId, uploadUrl}
+```
+
+TRANSCODING WORKER:
+```
+function transcodeVideo(videoId):
+    // Download original from S3
+    original = s3.get(f"videos/{videoId}/original.mp4")
+
+    // Transcode to multiple resolutions
+    resolutions = [
+        {name: "1080p", width: 1920, height: 1080, bitrate: "5000k"},
+        {name: "720p", width: 1280, height: 720, bitrate: "2500k"},
+        {name: "480p", width: 854, height: 480, bitrate: "1000k"},
+        {name: "360p", width: 640, height: 360, bitrate: "500k"}
+    ]
+
+    for resolution in resolutions:
+        // Transcode using FFmpeg
+        transcoded = ffmpeg.transcode(original, resolution.width, resolution.height, resolution.bitrate)
+
+        // Upload to S3
+        s3.put(f"videos/{videoId}/{resolution.name}.mp4", transcoded)
+
+        // Generate HLS playlist (for adaptive streaming)
+        hlsPlaylist = ffmpeg.generateHLS(transcoded)
+        s3.put(f"videos/{videoId}/{resolution.name}.m3u8", hlsPlaylist)
+
+    // Update metadata
+    db.update("UPDATE videos SET status='READY', duration=?, resolutions=? WHERE video_id=?",
+              getDuration(original), ["1080p", "720p", "480p", "360p"], videoId)
+
+    // Publish event
+    kafka.publish("video.ready", {videoId})
+```
+
+TRADE-OFF:
+- ✅ Fast upload (direct to S3, no API bottleneck)
+- ✅ Async processing (don't block user)
+- ❌ More storage (4 copies per video)
+- ❌ Transcoding cost (CPU-intensive)
+
+
+================================================================================
+DEEP DIVE 2: VIDEO STREAMING (ADAPTIVE BITRATE)
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: User has slow internet. How to stream video without buffering?
+
+SOLUTION: Adaptive Bitrate Streaming (HLS/DASH) ⭐ STANDARD
+
+HLS (HTTP Live Streaming):
+- Split video into 10-second chunks
+- Generate playlist (.m3u8) with links to chunks
+- Client downloads chunks sequentially
+- Client measures bandwidth, switches resolution dynamically
+
+```
+// Master playlist (lists all resolutions)
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+1080p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480
+480p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360
+360p.m3u8
+```
+
+```
+// 1080p playlist (lists all chunks)
+#EXTM3U
+#EXT-X-TARGETDURATION:10
+#EXTINF:10.0,
+chunk_0.ts
+#EXTINF:10.0,
+chunk_1.ts
+#EXTINF:10.0,
+chunk_2.ts
+...
+```
+
+CLIENT LOGIC:
+```
+function playVideo(videoId):
+    // Download master playlist
+    masterPlaylist = cdn.get(f"videos/{videoId}/master.m3u8")
+
+    // Start with lowest resolution (fast startup)
+    currentResolution = "360p"
+    playlist = cdn.get(f"videos/{videoId}/{currentResolution}.m3u8")
+
+    // Download and play chunks
+    for chunk in playlist.chunks:
+        startTime = now()
+        chunkData = cdn.get(chunk.url)
+        downloadTime = now() - startTime
+
+        // Measure bandwidth
+        bandwidth = chunk.size / downloadTime
+
+        // Switch resolution based on bandwidth
+        if bandwidth > 5000000:
+            currentResolution = "1080p"
+        elif bandwidth > 2500000:
+            currentResolution = "720p"
+        elif bandwidth > 1000000:
+            currentResolution = "480p"
+        else:
+            currentResolution = "360p"
+
+        // Play chunk
+        videoPlayer.play(chunkData)
+```
+
+TRADE-OFF:
+- ✅ No buffering (adapts to bandwidth)
+- ✅ Fast startup (start with low resolution)
+- ❌ More storage (chunks for each resolution)
+
+
+================================================================================
+DEEP DIVE 3: RECOMMENDATIONS
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: Suggest relevant videos to user
+
+APPROACH 1: Collaborative Filtering
+- Find users with similar watch history
+- Recommend videos they watched
+
+```
+function getRecommendations(userId):
+    // Get user's watch history
+    watchedVideos = db.query("SELECT video_id FROM views WHERE user_id=?", userId)
+
+    // Find similar users (who watched same videos)
+    similarUsers = db.query("SELECT user_id, COUNT(*) as similarity FROM views WHERE video_id IN (?) AND user_id != ? GROUP BY user_id ORDER BY similarity DESC LIMIT 100", watchedVideos, userId)
+
+    // Get videos watched by similar users
+    recommendations = db.query("SELECT video_id, COUNT(*) as score FROM views WHERE user_id IN (?) AND video_id NOT IN (?) GROUP BY video_id ORDER BY score DESC LIMIT 20", similarUsers, watchedVideos)
+
+    return recommendations
+```
+
+APPROACH 2: Content-Based Filtering
+- Recommend videos similar to what user watched
+- Based on tags, category, title
+
+```
+function getRecommendations(userId):
+    // Get user's watch history
+    watchedVideos = db.query("SELECT video_id FROM views WHERE user_id=?", userId)
+
+    // Get tags from watched videos
+    tags = db.query("SELECT tag FROM video_tags WHERE video_id IN (?)", watchedVideos)
+
+    // Find videos with similar tags
+    recommendations = db.query("SELECT video_id, COUNT(*) as score FROM video_tags WHERE tag IN (?) AND video_id NOT IN (?) GROUP BY video_id ORDER BY score DESC LIMIT 20", tags, watchedVideos)
+
+    return recommendations
+```
+
+APPROACH 3: Hybrid (YouTube's approach) ⭐ STANDARD
+- Combine collaborative + content-based + trending
+- Use ML model to rank
+
+```
+function getRecommendations(userId):
+    // Get candidates from multiple sources
+    collaborative = getCollaborativeRecommendations(userId)
+    contentBased = getContentBasedRecommendations(userId)
+    trending = getTrendingVideos()
+
+    // Combine and rank using ML model
+    candidates = collaborative + contentBased + trending
+    scores = mlModel.predict(userId, candidates)
+
+    // Sort by score
+    recommendations = sortByScore(candidates, scores)
+    return recommendations[:20]
+```
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+-- Videos table
+CREATE TABLE videos (
+    video_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    title VARCHAR(255),
+    description TEXT,
+    duration INT,  -- seconds
+    status VARCHAR(20),  -- "UPLOADING", "PROCESSING", "READY"
+    view_count BIGINT,
+    like_count INT,
+    created_at TIMESTAMP,
+    INDEX idx_user (user_id),
+    INDEX idx_created (created_at DESC)
+);
+
+-- Views table
+CREATE TABLE views (
+    view_id BIGINT PRIMARY KEY,
+    video_id BIGINT,
+    user_id BIGINT,
+    watch_time INT,  -- seconds watched
+    created_at TIMESTAMP,
+    INDEX idx_video (video_id),
+    INDEX idx_user (user_id)
+);
+
+-- Comments table
+CREATE TABLE comments (
+    comment_id BIGINT PRIMARY KEY,
+    video_id BIGINT,
+    user_id BIGINT,
+    text TEXT,
+    created_at TIMESTAMP,
+    INDEX idx_video (video_id)
+);
+```
+
+
+================================================================================
+DATA FLOWS & TRADE-OFFS
+================================================================================
+
+UPLOAD FLOW:
+1. User uploads video → Get presigned S3 URL
+2. User uploads directly to S3
+3. S3 triggers event → Kafka
+4. Transcoding worker transcodes to 4 resolutions
+5. Worker uploads to S3, updates metadata
+6. Video ready for streaming
+
+STREAMING FLOW:
+1. User requests video → API returns master playlist URL
+2. Client downloads master playlist from CDN
+3. Client selects resolution, downloads playlist
+4. Client downloads chunks, measures bandwidth
+5. Client switches resolution dynamically
+
+RECOMMENDATION FLOW:
+1. User watches video → Record view in database
+2. Background job updates recommendation model
+3. User requests recommendations → API queries model
+4. Return top 20 videos
+
+
+================================================================================
+MONITORING & COST
+================================================================================
+
+KEY METRICS:
+- Upload success rate
+- Transcoding latency
+- Video start time (time to first frame)
+- Buffering ratio (% of time buffering)
+- CDN cache hit ratio
+
+COST: ~$145M/month for 2B users, 100M hours watched/day
+
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ S3 (Videos)   │  │ Kafka         │  │ ElasticSearch │
+│ (Metadata)    │  │               │  │ (Events)      │  │ (Search)      │
+└───────────────┘  └───────────────┘  └───────┬───────┘  └───────────────┘
+                                              │
+                                              ▼
+                                     ┌───────────────┐
+                                     │ Transcoding   │
+                                     │ Workers       │
+                                     └───────────────┘
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. UPLOAD VIDEO
+```
+POST /api/videos/upload
+Content-Type: multipart/form-data
+Authorization: Bearer <JWT_TOKEN>
+
+Request:
+--boundary
+Content-Disposition: form-data; name="video"; filename="my_video.mp4"
+Content-Type: video/mp4
+
+<binary video data>
+--boundary
+Content-Disposition: form-data; name="title"
+
+My Awesome Video
+--boundary
+Content-Disposition: form-data; name="description"
+
+This is my first video!
+--boundary
+Content-Disposition: form-data; name="tags"
+
+["tutorial", "coding", "python"]
+--boundary--
+
+Response (201 Created):
+{
+  "video_id": "dQw4w9WgXcQ",
+  "title": "My Awesome Video",
+  "status": "processing",  // processing, ready, failed
+  "upload_url": "https://youtube.com/watch?v=dQw4w9WgXcQ",
+  "created_at": "2024-01-01T00:00:00Z"
+}
+
+Response (413 Payload Too Large):
+{
+  "error": "file_too_large",
+  "message": "Video must be less than 256 GB"
+}
+```
+
+2. GET VIDEO (Watch Page)
+```
+GET /api/videos/dQw4w9WgXcQ
+
+Response (200 OK):
+{
+  "video_id": "dQw4w9WgXcQ",
+  "title": "My Awesome Video",
+  "description": "This is my first video!",
+  "channel": {
+    "channel_id": "UC_abc123",
+    "name": "John's Channel",
+    "subscribers": 10000
+  },
+  "views": 1000000,
+  "likes": 50000,
+  "dislikes": 1000,
+  "created_at": "2024-01-01T00:00:00Z",
+  "duration": 600,  // seconds
+  "video_urls": {
+    "1080p": "https://cdn.youtube.com/dQw4w9WgXcQ_1080.mp4",
+    "720p": "https://cdn.youtube.com/dQw4w9WgXcQ_720.mp4",
+    "480p": "https://cdn.youtube.com/dQw4w9WgXcQ_480.mp4",
+    "360p": "https://cdn.youtube.com/dQw4w9WgXcQ_360.mp4"
+  },
+  "hls_url": "https://cdn.youtube.com/dQw4w9WgXcQ/master.m3u8"
+}
+```
+
+3. STREAM VIDEO (HLS Manifest)
+```
+GET /dQw4w9WgXcQ/master.m3u8
+
+Response (200 OK):
+Content-Type: application/vnd.apple.mpegurl
+
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+1080p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720
+720p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=854x480
+480p.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+360p.m3u8
+
+// Client requests specific quality
+GET /dQw4w9WgXcQ/720p.m3u8
+
+Response (200 OK):
+#EXTM3U
+#EXT-X-TARGETDURATION:10
+#EXTINF:10.0,
+segment_0.ts
+#EXTINF:10.0,
+segment_1.ts
+#EXTINF:10.0,
+segment_2.ts
+...
+```
+
+4. LIKE VIDEO
+```
+POST /api/videos/dQw4w9WgXcQ/like
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "liked": true,
+  "likes_count": 50001
+}
+```
+
+5. COMMENT ON VIDEO
+```
+POST /api/videos/dQw4w9WgXcQ/comments
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "text": "Great video!"
+}
+
+Response (201 Created):
+{
+  "comment_id": "comment_123",
+  "text": "Great video!",
+  "author": {
+    "user_id": "user_789",
+    "username": "johndoe"
+  },
+  "created_at": "2024-01-01T00:00:00Z",
+  "likes": 0
+}
+```
+
+6. SEARCH VIDEOS
+```
+GET /api/search?q=python+tutorial&limit=20
+
+Response (200 OK):
+{
+  "videos": [
+    {
+      "video_id": "dQw4w9WgXcQ",
+      "title": "Python Tutorial for Beginners",
+      "thumbnail": "https://cdn.youtube.com/dQw4w9WgXcQ_thumb.jpg",
+      "channel": "John's Channel",
+      "views": 1000000,
+      "created_at": "2024-01-01T00:00:00Z"
+    },
+    ...
+  ],
+  "total": 1000
+}
+```
+
+7. GET RECOMMENDATIONS
+```
+GET /api/videos/dQw4w9WgXcQ/recommendations?limit=10
+
+Response (200 OK):
+{
+  "videos": [
+    {
+      "video_id": "abc123",
+      "title": "Related Video",
+      "thumbnail": "https://cdn.youtube.com/abc123_thumb.jpg",
+      "views": 500000
+    },
+    ...
+  ]
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - Video/comment created
+204 No Content      - Video deleted
+400 Bad Request     - Invalid video format
+401 Unauthorized    - Invalid/missing JWT
+404 Not Found       - Video not found
+413 Payload Too Large - Video > 256 GB
+429 Too Many Requests - Rate limit
+
+================================================================================
+VIDEO STREAMING (HLS - HTTP Live Streaming)
+================================================================================
+
+WHY HLS?
+- ✅ Adaptive bitrate (switches quality based on bandwidth)
+- ✅ Works over HTTP (no special server needed)
+- ✅ Supported by all browsers
+- ✅ CDN-friendly (cache segments)
+
+HOW IT WORKS:
+```
+1. Client requests master playlist
+   GET /video_id/master.m3u8
+
+2. Server returns available qualities
+   #EXTM3U
+   #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+   1080p.m3u8
+   ...
+
+3. Client selects quality based on bandwidth
+   GET /video_id/1080p.m3u8
+
+4. Server returns segment playlist
+   #EXTM3U
+   #EXTINF:10.0,
+   segment_0.ts
+   #EXTINF:10.0,
+   segment_1.ts
+   ...
+
+5. Client downloads segments sequentially
+   GET /video_id/segment_0.ts
+   GET /video_id/segment_1.ts
+   ...
+
+6. Client monitors bandwidth, switches quality if needed
+   (If bandwidth drops, switch to 720p.m3u8)
+```
+
+SEGMENT SIZE:
+- 10 seconds per segment (balance between latency and overhead)
+- Smaller segments = lower latency, more HTTP requests
+- Larger segments = higher latency, fewer HTTP requests
+
+================================================================================
+VIDEO PROCESSING PIPELINE
+================================================================================
+
+```python
+# 1. Upload video to S3
+s3.upload(video_file, f"uploads/{video_id}/original.mp4")
+
+# 2. Queue transcoding job
+kafka.publish("video.uploaded", {
+    "video_id": video_id,
+    "s3_key": f"uploads/{video_id}/original.mp4"
+})
+
+# 3. Transcoding worker processes video
+def transcode_video(video_id, s3_key):
+    # Download original
+    video = s3.download(s3_key)
+
+    # Transcode to multiple resolutions
+    resolutions = [
+        ("1080p", 1920, 1080, 5000),  # width, height, bitrate (kbps)
+        ("720p", 1280, 720, 2800),
+        ("480p", 854, 480, 1400),
+        ("360p", 640, 360, 800)
+    ]
+
+    for name, width, height, bitrate in resolutions:
+        # Transcode with FFmpeg
+        output = ffmpeg.transcode(
+            input=video,
+            width=width,
+            height=height,
+            bitrate=bitrate,
+            codec="h264",
+            format="mp4"
+        )
+
+        # Upload to S3
+        s3.upload(output, f"videos/{video_id}/{name}.mp4")
+
+        # Generate HLS segments
+        segments = ffmpeg.segment(output, segment_duration=10)
+        for i, segment in enumerate(segments):
+            s3.upload(segment, f"videos/{video_id}/{name}/segment_{i}.ts")
+
+        # Generate HLS playlist
+        playlist = generate_hls_playlist(segments)
+        s3.upload(playlist, f"videos/{video_id}/{name}.m3u8")
+
+    # Generate master playlist
+    master = generate_master_playlist(resolutions)
+    s3.upload(master, f"videos/{video_id}/master.m3u8")
+
+    # Update video status
+    db.update("UPDATE videos SET status = 'ready' WHERE video_id = ?", video_id)
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: POST /api/videos/upload, GET /api/videos/:id, GET /:id/master.m3u8,
+   POST /api/videos/:id/like, GET /api/search
+
+Q2: How does adaptive bitrate streaming work?
+A: HLS - client requests master playlist, selects quality based on bandwidth,
+   downloads 10-second segments, switches quality dynamically
+
+Q3: What video formats do you support?
+A: Accept MP4, MOV, AVI; transcode to H.264 MP4 + HLS segments
+
+Q4: What resolutions do you generate?
+A: 1080p, 720p, 480p, 360p (YouTube's standard resolutions)
+
+Q5: How long does transcoding take?
+A: ~1x video duration (10-minute video = 10 minutes to transcode)
+
+Q6: What's the upload size limit?
+A: 256 GB (YouTube's actual limit)
+
+Q7: How do you handle live streaming?
+A: Similar to HLS, but generate segments in real-time (RTMP ingest)
+
+Q8: How do you optimize CDN costs?
+A: Cache popular videos, use tiered storage (hot/warm/cold)
+
+COST: ~$500K/month for 2B users, 500M hours watched/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

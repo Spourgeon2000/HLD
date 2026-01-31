@@ -1,0 +1,313 @@
+================================================================================
+METRICS SYSTEM - APPLICATION PERFORMANCE MONITORING
+================================================================================
+🟢 LEVEL 1 - EASY (Metrics collection, aggregation, visualization)
+
+PROBLEM: Monitor application performance and health
+- Collect metrics (CPU, memory, requests/sec, latency)
+- Aggregate and store metrics
+- Visualize metrics (dashboards)
+- Alert on anomalies
+
+KEY CHALLENGES:
+1. COLLECTION: Collect metrics from 1000s of servers
+2. AGGREGATION: Aggregate metrics efficiently
+3. STORAGE: Store time-series data
+4. QUERY: Fast queries for dashboards
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. METRICS COLLECTION ⭐ CORE
+   - Counter (requests_total)
+   - Gauge (cpu_usage, memory_usage)
+   - Histogram (request_latency)
+   - Summary (request_duration)
+
+2. AGGREGATION
+   - Sum, average, min, max, percentiles
+   - Group by labels (service, endpoint, status)
+
+3. STORAGE
+   - Time-series database (Prometheus, InfluxDB)
+   - Retention policy (keep 30 days)
+
+4. VISUALIZATION
+   - Dashboards (Grafana)
+   - Real-time graphs
+
+5. ALERTING
+   - Alert on thresholds (CPU > 80%)
+   - Alert on anomalies
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 1M metrics/sec
+   - Support 10K services
+   - Horizontal scaling (Prometheus federation)
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Replication (2x)
+   - Graceful degradation (drop metrics if overloaded)
+
+3. LATENCY
+   - Metric ingestion: <100ms (p95)
+   - Query: <1s (p95)
+   - Alert evaluation: <10s
+
+4. RETENTION
+   - Raw data: 30 days
+   - Downsampled data: 1 year (1m → 1h → 1d)
+
+5. CONSISTENCY
+   - Eventual consistency (acceptable for metrics)
+
+6. RELIABILITY
+   - Alert delivery: 99.9% success rate
+   - Deduplication of alerts
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Services    │
+                    │  (Emit       │
+                    │   Metrics)   │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Metrics Collector    │
+              │   (Prometheus)         │
+              └────────────┬───────────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Time-Series DB       │
+              │   (Prometheus/InfluxDB)│
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Grafana       │  │ Alertmanager  │  │ S3 (Archive)  │
+│ (Dashboards)  │  │ (Alerts)      │  │               │
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+METRICS INSTRUMENTATION:
+```python
+from prometheus_client import Counter, Gauge, Histogram, Summary
+
+# Counter: Monotonically increasing value
+requests_total = Counter('requests_total', 'Total requests', ['service', 'endpoint', 'status'])
+
+# Gauge: Value that can go up or down
+cpu_usage = Gauge('cpu_usage_percent', 'CPU usage percentage', ['service'])
+memory_usage = Gauge('memory_usage_bytes', 'Memory usage in bytes', ['service'])
+
+# Histogram: Observations in buckets
+request_latency = Histogram('request_latency_seconds', 'Request latency', ['service', 'endpoint'])
+
+# Summary: Observations with quantiles
+request_duration = Summary('request_duration_seconds', 'Request duration', ['service', 'endpoint'])
+
+# Usage
+@app.route("/api/users")
+def getUsers():
+    start = time.time()
+    
+    try:
+        // Process request
+        users = db.query("SELECT * FROM users")
+        
+        // Record metrics
+        requests_total.labels(service='user-service', endpoint='/api/users', status='200').inc()
+        request_latency.labels(service='user-service', endpoint='/api/users').observe(time.time() - start)
+        
+        return users
+    
+    except Exception as e:
+        requests_total.labels(service='user-service', endpoint='/api/users', status='500').inc()
+        raise e
+
+# System metrics
+def collectSystemMetrics():
+    while True:
+        cpu_usage.labels(service='user-service').set(psutil.cpu_percent())
+        memory_usage.labels(service='user-service').set(psutil.virtual_memory().used)
+        time.sleep(10)
+
+Thread(target=collectSystemMetrics, daemon=True).start()
+```
+
+PROMETHEUS CONFIGURATION:
+```yaml
+# prometheus.yml
+global:
+  scrape_interval: 15s  # Scrape metrics every 15 seconds
+
+scrape_configs:
+  - job_name: 'user-service'
+    static_configs:
+      - targets: ['user-service:8080']
+  
+  - job_name: 'order-service'
+    static_configs:
+      - targets: ['order-service:8080']
+  
+  - job_name: 'payment-service'
+    static_configs:
+      - targets: ['payment-service:8080']
+```
+
+QUERYING METRICS (PromQL):
+```
+# Average request latency over last 5 minutes
+rate(request_latency_seconds_sum[5m]) / rate(request_latency_seconds_count[5m])
+
+# 95th percentile latency
+histogram_quantile(0.95, rate(request_latency_seconds_bucket[5m]))
+
+# Requests per second
+rate(requests_total[1m])
+
+# Error rate
+rate(requests_total{status="500"}[5m]) / rate(requests_total[5m])
+
+# CPU usage by service
+cpu_usage_percent{service="user-service"}
+```
+
+ALERTING RULES:
+```yaml
+# alerts.yml
+groups:
+  - name: service_alerts
+    rules:
+      # High error rate
+      - alert: HighErrorRate
+        expr: rate(requests_total{status="500"}[5m]) / rate(requests_total[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High error rate on {{ $labels.service }}"
+          description: "Error rate is {{ $value }}%"
+      
+      # High latency
+      - alert: HighLatency
+        expr: histogram_quantile(0.95, rate(request_latency_seconds_bucket[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High latency on {{ $labels.service }}"
+          description: "95th percentile latency is {{ $value }}s"
+      
+      # High CPU usage
+      - alert: HighCPU
+        expr: cpu_usage_percent > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage on {{ $labels.service }}"
+          description: "CPU usage is {{ $value }}%"
+```
+
+CUSTOM METRICS SYSTEM:
+```python
+class MetricsSystem:
+    def __init__(self):
+        self.metrics = {}  // metricName → list of (timestamp, value, labels)
+    
+    def record(self, metricName, value, labels=None):
+        if metricName not in self.metrics:
+            self.metrics[metricName] = []
+        
+        self.metrics[metricName].append({
+            "timestamp": time.time(),
+            "value": value,
+            "labels": labels or {}
+        })
+    
+    def query(self, metricName, startTime, endTime, aggregation="avg"):
+        if metricName not in self.metrics:
+            return None
+        
+        // Filter by time range
+        filtered = [
+            m for m in self.metrics[metricName]
+            if startTime <= m["timestamp"] <= endTime
+        ]
+        
+        if not filtered:
+            return None
+        
+        // Aggregate
+        values = [m["value"] for m in filtered]
+        
+        if aggregation == "avg":
+            return sum(values) / len(values)
+        elif aggregation == "sum":
+            return sum(values)
+        elif aggregation == "min":
+            return min(values)
+        elif aggregation == "max":
+            return max(values)
+        elif aggregation == "p95":
+            return sorted(values)[int(len(values) * 0.95)]
+
+# Usage
+metrics = MetricsSystem()
+
+# Record metrics
+metrics.record("request_latency", 0.123, {"service": "user-service", "endpoint": "/api/users"})
+metrics.record("cpu_usage", 45.2, {"service": "user-service"})
+
+# Query metrics
+avgLatency = metrics.query("request_latency", startTime=now() - 3600, endTime=now(), aggregation="avg")
+print(f"Average latency: {avgLatency}s")
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. RECORD METRIC
+POST /api/metrics
+{"name": "request_latency", "value": 0.045, "tags": {"service": "api", "endpoint": "/users"}}
+Response (201)
+
+2. QUERY METRICS
+GET /api/metrics/query?name=request_latency&start=2024-01-01T00:00:00Z&end=2024-01-02T00:00:00Z&aggregation=avg
+Response (200): {"value": 0.052, "unit": "seconds"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request
+
+INTERVIEW Q&A:
+Q: What metrics to track?
+A: Latency, throughput, error rate, CPU, memory, disk
+
+Q: How do you aggregate metrics?
+A: Time-series database (Prometheus) with downsampling (1s → 1m → 1h → 1d)
+
+Q: What API endpoints?
+A: POST /api/metrics, GET /api/metrics/query
+
+COST: ~$5K/month for Prometheus + Grafana
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

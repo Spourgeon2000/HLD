@@ -1,0 +1,634 @@
+================================================================================
+WHATSAPP - MESSAGING PLATFORM
+================================================================================
+🟡 LEVEL 2 - MEDIUM (Real-time messaging, end-to-end encryption, presence)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Send, Receive, Group Chat)
+4-6 min   | Non-Functional Requirements (Low latency, High availability)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: Message Delivery (WebSocket, Push)
+35-45 min | Deep Dive: Group Chat
+45-50 min | Deep Dive: End-to-End Encryption
+50-55 min | Data Flows
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+Build real-time messaging platform like WhatsApp/Telegram
+- Users send/receive messages in real-time
+- Group chats (up to 256 members)
+- End-to-end encryption
+- Message delivery status (sent, delivered, read)
+- Handle 2B users, 100B messages/day
+
+KEY CHALLENGES:
+1. REAL-TIME: Deliver messages instantly (<100ms)
+2. OFFLINE: Store messages for offline users
+3. GROUP CHAT: Deliver to 256 members efficiently
+4. ENCRYPTION: End-to-end encryption (server can't read)
+5. SCALABILITY: 100B messages/day = 1.2M messages/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. ONE-TO-ONE CHAT ⭐ CORE
+   - Send/receive text messages
+   - Send media (images, videos, audio)
+   - Message delivery status (sent, delivered, read)
+   - Typing indicators
+
+2. GROUP CHAT
+   - Create group (up to 256 members)
+   - Send message to group
+   - Add/remove members
+   - Group admin controls
+
+3. PRESENCE
+   - Online/offline status
+   - Last seen timestamp
+   - Typing indicators
+
+4. MEDIA SHARING
+   - Send images, videos, audio
+   - Compress media
+   - Generate thumbnails
+
+5. NOTIFICATIONS
+   - Push notifications for new messages
+   - Mute conversations
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+1. LATENCY: <100ms message delivery
+2. AVAILABILITY: 99.99% uptime
+3. CONSISTENCY: Strong consistency (no message loss)
+4. SCALABILITY: 2B users, 100B messages/day
+5. SECURITY: End-to-end encryption
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+ASSUMPTIONS:
+- 2B users, 50% active daily (1B users)
+- Each active user: 100 messages/day
+- Average message: 100 bytes
+
+TRAFFIC:
+- Messages/day: 1B users × 100 messages = 100B messages/day
+- Messages/sec: 100B / 86400 = 1.2M messages/sec
+- Peak (3x): 3.6M messages/sec
+
+STORAGE:
+- Messages/day: 100B messages × 100 bytes = 10 TB/day
+- Messages/year: 10 TB × 365 = 3.65 PB/year
+- With media (10% messages have media, 1 MB avg): 3.65 PB + 365 PB = 368.65 PB/year
+
+BANDWIDTH:
+- Upload: 1.2M messages/sec × 100 bytes = 120 MB/sec
+- Download: 1.2M messages/sec × 100 bytes = 120 MB/sec
+
+COST:
+- Storage: 368.65 PB × $23/TB/month = $8.5M/month
+- Servers: 2000 instances (c5.2xlarge) - $600K/month
+- Database: 100 instances (r5.4xlarge) - $100K/month
+- Total: ~$9.2M/month
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    │  (Mobile)    │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ WebSocket     │  │ WebSocket     │  │ WebSocket     │
+│ Server 1      │  │ Server 2      │  │ Server 3      │
+│ (Stateful)    │  │ (Stateful)    │  │ (Stateful)    │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Cassandra     │  │ Redis Cache   │  │ Kafka         │  │ S3 (Media)    │
+│ (Messages)    │  │ (Presence)    │  │ (Events)      │  │               │
+└───────────────┘  └───────────────┘  └───────┬───────┘  └───────────────┘
+                                              │
+                                              ▼
+                                     ┌───────────────┐
+                                     │ Push          │
+                                     │ Notification  │
+                                     │ Service       │
+                                     └───────────────┘
+
+COMPONENTS:
+1. WebSocket Server: Maintain persistent connections with clients
+2. Cassandra: Store messages (high write throughput)
+3. Redis: Cache presence, online users
+4. Kafka: Message queue for async processing
+5. S3: Store media files
+6. Push Notification: Send notifications to offline users
+
+
+
+
+================================================================================
+DEEP DIVE 1: MESSAGE DELIVERY (WEBSOCKET, PUSH)
+================================================================================
+
+PROBLEM: How to deliver messages in real-time?
+
+APPROACH 1: HTTP Polling (NAIVE)
+```
+// Client polls every 1 second
+function pollMessages():
+    while true:
+        messages = api.get("/messages/new")
+        display(messages)
+        sleep(1)
+```
+TRADE-OFF: ❌ Wasteful (99% requests return empty), ❌ High latency (1 second)
+
+APPROACH 2: WebSocket (STANDARD) ⭐
+```
+// Server maintains persistent connection
+function onClientConnect(userId, websocket):
+    // Store connection
+    redis.set(f"connection:{userId}", websocket.serverId)
+
+    // Listen for messages
+    while websocket.isOpen():
+        message = websocket.receive()
+        handleMessage(message)
+
+function sendMessage(senderId, receiverId, text):
+    messageId = generateId()
+
+    // Store message in database
+    db.insert("INSERT INTO messages (message_id, sender_id, receiver_id, text, timestamp) VALUES (?, ?, ?, ?, ?)",
+              messageId, senderId, receiverId, text, now())
+
+    // Check if receiver is online
+    receiverConnection = redis.get(f"connection:{receiverId}")
+
+    if receiverConnection:
+        // Receiver online: Send via WebSocket
+        websocket.send(receiverConnection, {messageId, senderId, text})
+    else:
+        // Receiver offline: Send push notification
+        pushNotification.send(receiverId, {senderId, text})
+
+    return messageId
+```
+
+TRADE-OFF: ✅ Real-time (<100ms), ✅ Efficient, ❌ Stateful (harder to scale)
+
+CONNECTION MANAGEMENT:
+```
+// Store which server each user is connected to
+redis.set(f"connection:{userId}", serverId)
+
+// When server crashes, reconnect users
+function onServerCrash(serverId):
+    users = redis.keys(f"connection:*:{serverId}")
+    for userId in users:
+        redis.delete(f"connection:{userId}")
+        // Client will auto-reconnect to another server
+```
+
+================================================================================
+DEEP DIVE 2: GROUP CHAT
+================================================================================
+
+PROBLEM: User sends message to group with 256 members. How to deliver efficiently?
+
+NAIVE APPROACH: Send to each member sequentially
+```
+function sendGroupMessage(senderId, groupId, text):
+    members = db.query("SELECT user_id FROM group_members WHERE group_id=?", groupId)
+
+    for memberId in members:
+        sendMessage(senderId, memberId, text)  // 256 sequential sends!
+```
+TRADE-OFF: ❌ Slow (256 × 100ms = 25 seconds!)
+
+OPTIMIZED APPROACH: Fan-out with Kafka ⭐
+```
+function sendGroupMessage(senderId, groupId, text):
+    messageId = generateId()
+
+    // Store message once
+    db.insert("INSERT INTO messages (message_id, sender_id, group_id, text, timestamp) VALUES (?, ?, ?, ?, ?)",
+              messageId, senderId, groupId, text, now())
+
+    // Publish to Kafka (async fan-out)
+    kafka.publish("group.message", {messageId, groupId})
+
+    return messageId
+
+// Kafka consumer (fan-out worker)
+function fanOutGroupMessage(messageId, groupId):
+    // Get all group members
+    members = db.query("SELECT user_id FROM group_members WHERE group_id=?", groupId)
+
+    // Get message
+    message = db.query("SELECT * FROM messages WHERE message_id=?", messageId)
+
+    // Send to each member (parallel)
+    for memberId in members:
+        connection = redis.get(f"connection:{memberId}")
+        if connection:
+            websocket.send(connection, message)
+        else:
+            pushNotification.send(memberId, message)
+```
+
+TRADE-OFF: ✅ Fast (async, parallel), ✅ Scalable
+
+================================================================================
+DEEP DIVE 3: END-TO-END ENCRYPTION
+================================================================================
+
+PROBLEM: Ensure server cannot read messages
+
+SOLUTION: Signal Protocol (WhatsApp uses this) ⭐
+
+KEY EXCHANGE:
+```
+// Each user has identity key pair (long-term)
+function registerUser(userId):
+    identityKeyPair = generateKeyPair()
+    db.insert("INSERT INTO users (user_id, public_key) VALUES (?, ?)", userId, identityKeyPair.publicKey)
+    return identityKeyPair.privateKey  // Store on device only!
+
+// When starting conversation, exchange keys
+function startConversation(userA, userB):
+    // Get public keys
+    publicKeyA = db.query("SELECT public_key FROM users WHERE user_id=?", userA)
+    publicKeyB = db.query("SELECT public_key FROM users WHERE user_id=?", userB)
+
+    // Each user computes shared secret (Diffie-Hellman)
+    sharedSecretA = ECDH(userA.privateKey, publicKeyB)
+    sharedSecretB = ECDH(userB.privateKey, publicKeyA)
+    // sharedSecretA == sharedSecretB (but server doesn't know it!)
+```
+
+MESSAGE ENCRYPTION:
+```
+function sendEncryptedMessage(senderId, receiverId, text):
+    // Encrypt message with shared secret
+    encryptedText = AES.encrypt(text, sharedSecret)
+
+    // Send encrypted message to server
+    api.post("/messages", {senderId, receiverId, encryptedText})
+
+    // Server stores encrypted message (can't read it!)
+    db.insert("INSERT INTO messages (sender_id, receiver_id, encrypted_text) VALUES (?, ?, ?)",
+              senderId, receiverId, encryptedText)
+
+function receiveEncryptedMessage(messageId):
+    // Get encrypted message from server
+    message = api.get(f"/messages/{messageId}")
+
+    // Decrypt with shared secret
+    text = AES.decrypt(message.encryptedText, sharedSecret)
+
+    return text
+```
+
+TRADE-OFF: ✅ Secure (server can't read), ❌ More complex, ❌ Can't search messages on server
+
+================================================================================
+DATABASE SCHEMA & DATA FLOWS
+================================================================================
+
+```sql
+CREATE TABLE messages (
+    message_id BIGINT PRIMARY KEY,
+    sender_id BIGINT,
+    receiver_id BIGINT,
+    group_id BIGINT,
+    encrypted_text BLOB,
+    timestamp TIMESTAMP,
+    status VARCHAR(20)
+);
+
+CREATE TABLE users (
+    user_id BIGINT PRIMARY KEY,
+    phone_number VARCHAR(20),
+    public_key BLOB,
+    last_seen TIMESTAMP
+);
+
+CREATE TABLE groups (
+    group_id BIGINT PRIMARY KEY,
+    name VARCHAR(255),
+    created_by BIGINT
+);
+
+CREATE TABLE group_members (
+    group_id BIGINT,
+    user_id BIGINT,
+    role VARCHAR(20),
+    PRIMARY KEY (group_id, user_id)
+);
+```
+
+================================================================================
+WEBSOCKET PROTOCOL ⭐ INTERVIEW FAVORITE
+================================================================================
+
+CONNECTION FLOW:
+```
+1. Client connects to WebSocket
+   ws://whatsapp.com/ws
+   Authorization: Bearer <JWT_TOKEN>
+
+2. Server authenticates and responds
+   {
+     "type": "connected",
+     "user_id": "user_123",
+     "session_id": "session_abc"
+   }
+
+3. Client sends message
+   {
+     "type": "message",
+     "to": "user_456",
+     "text": "Hello!",
+     "message_id": "msg_789",  // Client-generated for idempotency
+     "timestamp": 1640995200
+   }
+
+4. Server acknowledges (sent)
+   {
+     "type": "ack",
+     "message_id": "msg_789",
+     "status": "sent",
+     "server_timestamp": 1640995201
+   }
+
+5. Server delivers to recipient
+   {
+     "type": "message",
+     "from": "user_123",
+     "text": "Hello!",
+     "message_id": "msg_789",
+     "timestamp": 1640995200
+   }
+
+6. Recipient sends delivery receipt
+   {
+     "type": "receipt",
+     "message_id": "msg_789",
+     "status": "delivered"
+   }
+
+7. Server forwards receipt to sender
+   {
+     "type": "receipt",
+     "message_id": "msg_789",
+     "status": "delivered",
+     "timestamp": 1640995202
+   }
+
+8. Recipient reads message
+   {
+     "type": "receipt",
+     "message_id": "msg_789",
+     "status": "read"
+   }
+```
+
+MESSAGE STATUSES:
+- ✓ Sent (single checkmark) - Delivered to server
+- ✓✓ Delivered (double checkmark) - Delivered to recipient's device
+- ✓✓ Read (blue checkmarks) - Recipient opened chat
+
+================================================================================
+API ENDPOINTS
+================================================================================
+
+1. SEND MESSAGE
+```
+POST /api/messages
+Content-Type: application/json
+Authorization: Bearer <JWT_TOKEN>
+
+Request:
+{
+  "to": "user_456",
+  "text": "Hello!",
+  "message_id": "msg_789"  // Client-generated for idempotency
+}
+
+Response (201 Created):
+{
+  "message_id": "msg_789",
+  "status": "sent",
+  "timestamp": "2024-01-01T00:00:00Z"
+}
+
+Response (400 Bad Request):
+{
+  "error": "message_too_long",
+  "message": "Message exceeds 65,536 characters"
+}
+```
+
+2. GET MESSAGES (for offline users)
+```
+GET /api/messages?since=1640995200&limit=100
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "messages": [
+    {
+      "message_id": "msg_789",
+      "from": "user_123",
+      "text": "Hello!",
+      "timestamp": "2024-01-01T00:00:00Z",
+      "status": "delivered"
+    },
+    ...
+  ],
+  "has_more": true
+}
+```
+
+3. SEND MEDIA
+```
+POST /api/media
+Content-Type: multipart/form-data
+Authorization: Bearer <JWT_TOKEN>
+
+Request:
+--boundary
+Content-Disposition: form-data; name="file"; filename="photo.jpg"
+Content-Type: image/jpeg
+
+<binary data>
+--boundary--
+
+Response (201 Created):
+{
+  "media_id": "media_123",
+  "url": "https://cdn.whatsapp.com/media_123.jpg",
+  "thumbnail_url": "https://cdn.whatsapp.com/media_123_thumb.jpg",
+  "size": 1048576,
+  "type": "image"
+}
+
+// Then send message with media_id
+POST /api/messages
+{
+  "to": "user_456",
+  "media_id": "media_123",
+  "caption": "Check this out!"
+}
+```
+
+4. CREATE GROUP
+```
+POST /api/groups
+Content-Type: application/json
+Authorization: Bearer <JWT_TOKEN>
+
+Request:
+{
+  "name": "Family Group",
+  "members": ["user_456", "user_789"]
+}
+
+Response (201 Created):
+{
+  "group_id": "group_abc",
+  "name": "Family Group",
+  "members": ["user_123", "user_456", "user_789"],
+  "admin": "user_123",
+  "created_at": "2024-01-01T00:00:00Z"
+}
+```
+
+5. UPDATE PRESENCE
+```
+POST /api/presence
+Content-Type: application/json
+Authorization: Bearer <JWT_TOKEN>
+
+Request:
+{
+  "status": "online"  // online, offline, typing
+}
+
+Response (200 OK):
+{
+  "status": "online",
+  "last_seen": "2024-01-01T00:00:00Z"
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - Message/group created
+204 No Content      - Message deleted
+400 Bad Request     - Invalid message
+401 Unauthorized    - Invalid/missing JWT
+404 Not Found       - User/group not found
+413 Payload Too Large - Media > 16 MB
+429 Too Many Requests - Rate limit
+
+================================================================================
+END-TO-END ENCRYPTION
+================================================================================
+
+SIGNAL PROTOCOL:
+```
+1. Key Exchange (one-time, when users first chat)
+   - Each user has identity key pair (long-term)
+   - Each user generates signed pre-key
+   - Each user generates one-time pre-keys
+
+2. Sender encrypts message
+   - Generate shared secret using recipient's public keys
+   - Encrypt message with AES-256
+   - Send encrypted message + metadata to server
+
+3. Server forwards encrypted message
+   - Server CANNOT decrypt (no private keys)
+   - Server only sees metadata (from, to, timestamp)
+
+4. Recipient decrypts message
+   - Use private keys to derive shared secret
+   - Decrypt message with AES-256
+```
+
+MESSAGE FORMAT (encrypted):
+```json
+{
+  "from": "user_123",
+  "to": "user_456",
+  "encrypted_data": "AES256_ENCRYPTED_BLOB",
+  "sender_key_id": "key_abc",
+  "timestamp": 1640995200
+}
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: How does WebSocket work for messaging?
+A: Client connects, sends messages via WebSocket, server delivers in real-time,
+   sends delivery/read receipts back
+
+Q2: What are the message statuses?
+A: Sent (✓), Delivered (✓✓), Read (✓✓ blue)
+
+Q3: How do you handle offline users?
+A: Store messages in database, deliver when user comes online,
+   push notification to wake up app
+
+Q4: How does end-to-end encryption work?
+A: Signal Protocol - each user has key pair, messages encrypted with AES-256,
+   server can't decrypt (only forwards encrypted blobs)
+
+Q5: How do you handle group messages?
+A: Encrypt message separately for each member (fan-out),
+   or use group key (shared secret)
+
+Q6: What's the media size limit?
+A: 16 MB (WhatsApp's actual limit for photos/videos)
+
+Q7: How do you handle message ordering?
+A: Use timestamp + message_id, client sorts by timestamp
+
+Q8: How do you prevent duplicate messages?
+A: Client-generated message_id (idempotency), server deduplicates
+
+COST: ~$9.2M/month for 2B users, 100B messages/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

@@ -1,0 +1,314 @@
+yw================================================================================
+PASTEBIN - TEXT SHARING SERVICE
+================================================================================
+🟢 LEVEL 1 - EASY (Simple CRUD, URL generation, expiration)
+
+PROBLEM: Build text sharing service like Pastebin/GitHub Gist
+- Users paste text, get shareable URL
+- Support expiration (1 hour, 1 day, never)
+- Handle 1M pastes/day
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. CREATE PASTE ⭐ CORE
+   - Paste text (up to 10 MB)
+   - Set expiration (1 hour, 1 day, 1 week, never)
+   - Set privacy (public, unlisted, private)
+   - Get unique URL
+
+2. VIEW PASTE
+   - View paste by URL
+   - Syntax highlighting (optional)
+   - Raw text view
+
+3. EXPIRATION
+   - Auto-delete expired pastes
+   - Return 404 for expired pastes
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 1M pastes/day (12 pastes/sec)
+   - Support 10M views/day (116 views/sec)
+   - Horizontal scaling of API servers
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Multi-AZ deployment
+   - CDN for static content
+
+3. LATENCY
+   - Create paste: <200ms (p95)
+   - View paste: <100ms (p95)
+   - Redirect: <50ms (p95)
+
+4. DURABILITY
+   - Pastes: Store in database (replicate to 3+ nodes)
+   - Backup to S3 daily
+
+5. CONSISTENCY
+   - Strong consistency for paste creation
+   - Eventual consistency for view counts
+
+6. SECURITY
+   - HTTPS for all traffic
+   - Rate limiting: 10 pastes/hour per IP
+   - Spam detection
+   - Private pastes: authentication required
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- Pastes/day: 1M
+- Pastes/sec: 1M / 86400 = 12 pastes/sec
+- Average paste: 10 KB
+- Storage/day: 1M × 10 KB = 10 GB/day
+- Storage/year: 10 GB × 365 = 3.65 TB/year
+
+COST: ~$500/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Redis Cache   │  │ S3 (Large     │
+│ (Metadata)    │  │               │  │  Pastes)      │
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+KEY DESIGN DECISIONS
+================================================================================
+
+URL GENERATION:
+```
+function generateUrl():
+    // Generate 7-character URL (base62: a-z, A-Z, 0-9)
+    // 62^7 = 3.5 trillion possible URLs
+    
+    characters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    url = ""
+    for i in range(7):
+        url += random.choice(characters)
+    
+    return url  // e.g., "aB3xY9z"
+```
+
+CREATE PASTE:
+```
+function createPaste(text, expiration):
+    pasteId = generateUrl()
+    expiresAt = now() + expiration
+    
+    // Store in database
+    db.insert("INSERT INTO pastes (paste_id, text, expires_at) VALUES (?, ?, ?)",
+              pasteId, text, expiresAt)
+    
+    return f"https://pastebin.com/{pasteId}"
+```
+
+VIEW PASTE:
+```
+function viewPaste(pasteId):
+    // Check cache first
+    paste = redis.get(f"paste:{pasteId}")
+    if paste:
+        return paste
+    
+    // Cache miss: Query database
+    paste = db.query("SELECT * FROM pastes WHERE paste_id=? AND (expires_at IS NULL OR expires_at > ?)",
+                     pasteId, now())
+    
+    if not paste:
+        return 404
+    
+    // Cache for 1 hour
+    redis.set(f"paste:{pasteId}", paste, EX=3600)
+    
+    return paste
+```
+
+EXPIRATION CLEANUP:
+```
+// Background job runs every hour
+function cleanupExpiredPastes():
+    db.delete("DELETE FROM pastes WHERE expires_at < ?", now())
+```
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE pastes (
+    paste_id VARCHAR(10) PRIMARY KEY,
+    text TEXT,
+    expires_at TIMESTAMP,
+    privacy VARCHAR(20),  -- "PUBLIC", "UNLISTED", "PRIVATE"
+    created_at TIMESTAMP,
+    INDEX idx_expires (expires_at)
+);
+```
+
+================================================================================
+TRADE-OFFS
+================================================================================
+
+URL COLLISION:
+- Probability of collision: Very low (62^7 = 3.5 trillion)
+- If collision: Retry with new URL
+
+STORAGE:
+- Small pastes (<10 KB): Store in PostgreSQL
+- Large pastes (>10 KB): Store in S3, keep reference in PostgreSQL
+
+CACHING:
+- Cache popular pastes in Redis
+- TTL: 1 hour
+- Cache hit ratio: 80%
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+RESTful API DESIGN:
+
+1. CREATE PASTE
+```
+POST /api/pastes
+Content-Type: application/json
+
+Request Body:
+{
+  "content": "def hello():\n    print('Hello, World!')",
+  "title": "My Python Script",
+  "language": "python",
+  "expiration": "1d",        // 1h, 1d, 1w, never
+  "privacy": "unlisted"      // public, unlisted, private
+}
+
+Response (201 Created):
+{
+  "paste_id": "aB3xY9z",
+  "url": "https://pastebin.com/aB3xY9z",
+  "created_at": "2024-01-01T00:00:00Z",
+  "expires_at": "2024-01-02T00:00:00Z"
+}
+```
+
+2. GET PASTE
+```
+GET /aB3xY9z
+
+Response (200 OK):
+Content-Type: text/html
+// Returns HTML page with syntax highlighting
+
+GET /api/pastes/aB3xY9z
+Response (200 OK):
+{
+  "paste_id": "aB3xY9z",
+  "content": "def hello():\n    print('Hello, World!')",
+  "title": "My Python Script",
+  "views": 42
+}
+
+Response (404 Not Found):
+{
+  "error": "not_found",
+  "message": "Paste not found or has expired"
+}
+```
+
+3. GET RAW PASTE
+```
+GET /raw/aB3xY9z
+Response (200 OK):
+Content-Type: text/plain
+
+def hello():
+    print('Hello, World!')
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful GET
+201 Created         - Paste created
+204 No Content      - Paste deleted
+400 Bad Request     - Invalid content
+404 Not Found       - Paste not found/expired
+429 Too Many Requests - Rate limit (10 pastes/hour)
+
+================================================================================
+EXPIRATION HANDLING
+================================================================================
+
+```python
+@app.route("/<paste_id>")
+def get_paste(paste_id):
+    paste = db.query("SELECT * FROM pastes WHERE paste_id = ?", paste_id)
+
+    if not paste:
+        return {"error": "not_found"}, 404
+
+    # Check expiration
+    if paste.expires_at and paste.expires_at < datetime.now():
+        db.execute("DELETE FROM pastes WHERE paste_id = ?", paste_id)
+        return {"error": "not_found"}, 404
+
+    # Increment views
+    db.execute("UPDATE pastes SET views = views + 1 WHERE paste_id = ?", paste_id)
+
+    return render_template("paste.html", paste=paste)
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: POST /api/pastes, GET /:id, GET /raw/:id, DELETE /api/pastes/:id
+
+Q2: How handle expiration?
+A: Check expires_at on access, return 404 if expired, cron job to delete
+
+Q3: What status codes?
+A: 201 (created), 200 (success), 404 (not found), 429 (rate limit)
+
+Q4: How prevent abuse?
+A: Rate limiting (10 pastes/hour), max size (10 MB)
+
+Q5: How scale?
+A: Shard by paste_id, cache in Redis, store large pastes in S3
+
+COST: ~$500/month for 1M pastes/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

@@ -1,0 +1,468 @@
+================================================================================
+TINY URL - URL SHORTENING SERVICE
+================================================================================
+🟢 LEVEL 1 - EASY (URL shortening, base62 encoding, redirection)
+
+PROBLEM: Build URL shortening service like bit.ly/TinyURL
+- Shorten long URLs to short URLs
+- Redirect short URL to original URL
+- Track click analytics
+- Handle 1M URLs/day, 10M redirects/day
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. URL SHORTENING ⭐ CORE
+   - Input: https://www.example.com/very/long/url
+   - Output: https://tiny.url/aB3xY9z
+   - Short URL: 7 characters (base62)
+
+2. REDIRECTION
+   - User visits https://tiny.url/aB3xY9z
+   - Redirect to original URL
+
+3. CUSTOM ALIASES
+   - User can specify custom short URL
+   - Example: https://tiny.url/mylink
+
+4. EXPIRATION
+   - Set expiration time (1 day, 1 week, never)
+   - Auto-delete expired URLs
+
+5. ANALYTICS
+   - Track clicks
+   - Track referrers, user agents, locations
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 1M URL creations/day (12/sec)
+   - Support 10M redirects/day (116/sec)
+   - Horizontal scaling of API servers
+
+2. AVAILABILITY
+   - 99.99% uptime (critical for redirects)
+   - Multi-region deployment
+   - CDN for redirect caching
+
+3. LATENCY
+   - URL creation: <200ms (p95)
+   - Redirect: <10ms (p95)
+   - Cache redirects in CDN
+
+4. DURABILITY
+   - URLs: Never lose data (replicate to 3+ nodes)
+   - Backup to S3 daily
+
+5. CONSISTENCY
+   - Strong consistency for URL creation (prevent duplicates)
+   - Eventual consistency for analytics
+
+6. SECURITY
+   - HTTPS for all traffic
+   - Rate limiting: 100 URLs/hour per user
+   - Spam/malware detection
+   - Blacklist malicious URLs
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- URLs created/day: 1M
+- URLs created/sec: 1M / 86400 = 12 URLs/sec
+- Redirects/day: 10M
+- Redirects/sec: 10M / 86400 = 116 redirects/sec
+
+STORAGE:
+- URLs: 1M × 500 bytes × 365 = 182.5 GB/year
+- With 10 years: 1.825 TB
+
+URL SPACE:
+- 7 characters, base62 (a-z, A-Z, 0-9)
+- 62^7 = 3.5 trillion possible URLs
+- Enough for 1M URLs/day × 365 days × 10000 years
+
+COST: ~$1K/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Redis Cache   │  │ Zookeeper     │
+│ (URLs)        │  │               │  │ (ID Generator)│
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: URL SHORTENING ALGORITHM
+================================================================================
+
+APPROACH 1: Hash (MD5/SHA256)
+```
+function shortenURL(longURL):
+    hash = md5(longURL)  // 128-bit hash
+    shortURL = base62(hash[:7])  // Take first 7 characters
+    return shortURL
+```
+TRADE-OFF: ❌ Collision possible (different URLs → same hash)
+
+APPROACH 2: Auto-increment ID + Base62 ⭐ STANDARD
+```
+function shortenURL(longURL):
+    // Generate unique ID (auto-increment)
+    id = db.insert("INSERT INTO urls (long_url) VALUES (?) RETURNING id", longURL)
+    
+    // Convert ID to base62
+    shortURL = base62Encode(id)
+    
+    // Update database
+    db.update("UPDATE urls SET short_url=? WHERE id=?", shortURL, id)
+    
+    return shortURL
+
+function base62Encode(num):
+    chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    result = ""
+    
+    while num > 0:
+        result = chars[num % 62] + result
+        num = num // 62
+    
+    return result.rjust(7, 'a')  // Pad to 7 characters
+
+function base62Decode(str):
+    chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    num = 0
+    
+    for char in str:
+        num = num * 62 + chars.index(char)
+    
+    return num
+```
+
+TRADE-OFF:
+- ✅ No collisions (unique ID)
+- ✅ Predictable length (7 characters)
+- ❌ Sequential (can guess next URL)
+
+APPROACH 3: Random + Collision Check
+```
+function shortenURL(longURL):
+    while True:
+        // Generate random 7-character string
+        shortURL = randomBase62(7)
+        
+        // Check if already exists
+        existing = db.query("SELECT * FROM urls WHERE short_url=?", shortURL)
+        
+        if not existing:
+            // No collision, use this
+            db.insert("INSERT INTO urls (short_url, long_url) VALUES (?, ?)", shortURL, longURL)
+            return shortURL
+```
+
+TRADE-OFF:
+- ✅ Random (can't guess next URL)
+- ❌ Collision possible (need retry)
+
+OUR CHOICE: Auto-increment ID + Base62
+- Reason: No collisions, predictable
+- Trade-off: Sequential (acceptable for most use cases)
+
+================================================================================
+DEEP DIVE 2: DISTRIBUTED ID GENERATION
+================================================================================
+
+PROBLEM: Multiple servers need to generate unique IDs
+
+APPROACH 1: Database Auto-increment
+```
+id = db.insert("INSERT INTO urls (long_url) VALUES (?) RETURNING id", longURL)
+```
+TRADE-OFF: ❌ Single point of failure, ❌ Bottleneck
+
+APPROACH 2: Snowflake (Twitter's approach) ⭐ STANDARD
+```
+// 64-bit ID:
+// - 1 bit: unused
+// - 41 bits: timestamp (milliseconds since epoch)
+// - 10 bits: machine ID (1024 machines)
+// - 12 bits: sequence number (4096 IDs per millisecond per machine)
+
+class SnowflakeIDGenerator:
+    def __init__(self, machineId):
+        self.machineId = machineId
+        self.sequence = 0
+        self.lastTimestamp = 0
+    
+    def generateID(self):
+        timestamp = currentMillis()
+        
+        if timestamp == self.lastTimestamp:
+            // Same millisecond, increment sequence
+            self.sequence = (self.sequence + 1) % 4096
+            
+            if self.sequence == 0:
+                // Sequence overflow, wait for next millisecond
+                while timestamp <= self.lastTimestamp:
+                    timestamp = currentMillis()
+        else:
+            // New millisecond, reset sequence
+            self.sequence = 0
+        
+        self.lastTimestamp = timestamp
+        
+        // Combine: timestamp (41 bits) + machineId (10 bits) + sequence (12 bits)
+        id = (timestamp << 22) | (self.machineId << 12) | self.sequence
+        
+        return id
+```
+
+TRADE-OFF:
+- ✅ Distributed (no coordination needed)
+- ✅ High throughput (4096 IDs/ms per machine)
+- ✅ Sortable by time
+- ❌ Requires unique machine IDs
+
+APPROACH 3: Zookeeper (Centralized)
+```
+function generateID():
+    // Zookeeper maintains counter
+    id = zookeeper.incrementCounter("/url_counter")
+    return id
+```
+
+TRADE-OFF:
+- ✅ Guaranteed unique
+- ❌ Single point of failure
+- ❌ Slower (network call)
+
+================================================================================
+DEEP DIVE 3: REDIRECTION & CACHING
+================================================================================
+
+REDIRECTION:
+```
+@app.route("/<shortURL>")
+def redirect(shortURL):
+    // Check cache first
+    longURL = redis.get(f"url:{shortURL}")
+    
+    if longURL:
+        // Cache hit
+        return redirect(longURL, 301)  // Permanent redirect
+    
+    // Cache miss: Query database
+    url = db.query("SELECT long_url FROM urls WHERE short_url=?", shortURL)
+    
+    if not url:
+        return "URL not found", 404
+    
+    // Cache for 1 hour
+    redis.set(f"url:{shortURL}", url.long_url, EX=3600)
+    
+    // Track analytics
+    db.insert("INSERT INTO clicks (short_url, timestamp, ip, user_agent) VALUES (?, ?, ?, ?)",
+              shortURL, now(), request.ip, request.user_agent)
+    
+    return redirect(url.long_url, 301)
+```
+
+CACHE STRATEGY:
+- Cache popular URLs in Redis
+- TTL: 1 hour
+- Cache hit ratio: 90%
+
+301 vs 302 REDIRECT:
+- 301 (Permanent): Browser caches, won't hit server again (can't track clicks)
+- 302 (Temporary): Browser doesn't cache, hits server every time (can track clicks)
+- Trade-off: Use 301 for performance, 302 for analytics
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE urls (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    short_url VARCHAR(10) UNIQUE,
+    long_url TEXT,
+    user_id BIGINT,
+    expires_at TIMESTAMP,
+    created_at TIMESTAMP,
+    INDEX idx_short_url (short_url)
+);
+
+CREATE TABLE clicks (
+    click_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    short_url VARCHAR(10),
+    timestamp TIMESTAMP,
+    ip VARCHAR(45),
+    user_agent TEXT,
+    referrer TEXT,
+    INDEX idx_short_url (short_url),
+    INDEX idx_timestamp (timestamp)
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+RESTful API DESIGN:
+
+1. CREATE SHORT URL
+```
+POST /api/shorten
+Content-Type: application/json
+Authorization: Bearer <token>  // Optional for authenticated users
+
+Request Body:
+{
+  "long_url": "https://www.example.com/very/long/url/with/many/parameters",
+  "custom_alias": "mylink",      // Optional
+  "expiration": "7d"             // Optional: 1h, 1d, 7d, 30d, never
+}
+
+Response (201 Created):
+{
+  "short_url": "https://tiny.url/aB3xY9z",
+  "long_url": "https://www.example.com/very/long/url/with/many/parameters",
+  "short_code": "aB3xY9z",
+  "created_at": "2024-01-01T00:00:00Z",
+  "expires_at": "2024-01-08T00:00:00Z",
+  "clicks": 0
+}
+
+Response (400 Bad Request) - Invalid URL:
+{
+  "error": "invalid_url",
+  "message": "The provided URL is not valid"
+}
+
+Response (409 Conflict) - Custom alias taken:
+{
+  "error": "alias_taken",
+  "message": "The custom alias 'mylink' is already taken"
+}
+```
+
+2. REDIRECT SHORT URL
+```
+GET /aB3xY9z
+
+Response (302 Found):
+Location: https://www.example.com/very/long/url/with/many/parameters
+
+Response (404 Not Found) - URL not found or expired:
+{
+  "error": "not_found",
+  "message": "Short URL not found or has expired"
+}
+```
+
+3. GET URL ANALYTICS
+```
+GET /api/urls/aB3xY9z/analytics
+Authorization: Bearer <token>
+
+Response (200 OK):
+{
+  "short_url": "https://tiny.url/aB3xY9z",
+  "long_url": "https://www.example.com/very/long/url",
+  "clicks": 1234,
+  "created_at": "2024-01-01T00:00:00Z",
+  "analytics": {
+    "clicks_by_date": {"2024-01-01": 100, "2024-01-02": 234},
+    "clicks_by_country": {"US": 500, "UK": 300},
+    "clicks_by_referrer": {"twitter.com": 400, "direct": 200}
+  }
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful GET request
+201 Created         - URL successfully shortened
+302 Found           - Temporary redirect (not cached, allows analytics)
+400 Bad Request     - Invalid URL or parameters
+404 Not Found       - Short URL not found or expired
+409 Conflict        - Custom alias already taken
+429 Too Many Requests - Rate limit exceeded
+
+REDIRECT: 301 vs 302
+- 301 Moved Permanently: Cached by browsers (can't track analytics)
+- 302 Found: Not cached (every visit hits server → accurate analytics) ⭐ USE THIS
+
+================================================================================
+ANALYTICS TRACKING
+================================================================================
+
+```python
+@app.route("/<short_code>")
+def redirect_url(short_code):
+    url = db.query("SELECT long_url FROM urls WHERE short_code = ?", short_code)
+
+    if not url or url.expired:
+        return {"error": "not_found"}, 404
+
+    # Track analytics (async, don't block redirect)
+    track_click_async(
+        short_code=short_code,
+        ip=request.remote_addr,
+        user_agent=request.headers.get("User-Agent"),
+        referrer=request.headers.get("Referer")
+    )
+
+    # Redirect (302 for analytics)
+    return redirect(url.long_url, code=302)
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What HTTP status code for redirect?
+A: 302 Found (allows analytics tracking, not cached by browsers)
+
+Q2: What API endpoints would you design?
+A: POST /api/shorten, GET /:code, GET /api/urls/:code/analytics
+
+Q3: How do you track analytics?
+A: Track on redirect (IP, user agent, referrer), async processing with Kafka
+
+Q4: How do you prevent abuse?
+A: Rate limiting (100 URLs/hour), authentication, URL validation
+
+Q5: What if short code collides?
+A: Retry with new random code (rare with 62^7 = 3.5T combinations)
+
+COST: ~$1K/month for 1M URLs/day, 10M redirects/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

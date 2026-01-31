@@ -1,0 +1,397 @@
+================================================================================
+E-COMMERCE - ONLINE SHOPPING PLATFORM
+================================================================================
+🟡 LEVEL 2 - MEDIUM (Inventory, cart, checkout, payments)
+
+PROBLEM: Build e-commerce platform like Amazon/Shopify
+- Browse products, add to cart
+- Checkout and payment
+- Inventory management
+- Handle 10M users, 1M orders/day
+
+KEY CHALLENGES:
+1. INVENTORY: Track stock levels, prevent overselling
+2. CART: Manage shopping cart (session, persistence)
+3. CHECKOUT: Handle payment, order creation
+4. SCALABILITY: 10M users, 1M orders/day
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. PRODUCT CATALOG ⭐ CORE
+   - Browse products by category
+   - Search products
+   - View product details
+
+2. SHOPPING CART
+   - Add/remove items from cart
+   - Update quantities
+   - Persist cart (logged in users)
+
+3. CHECKOUT
+   - Enter shipping address
+   - Select payment method
+   - Place order
+
+4. INVENTORY MANAGEMENT
+   - Track stock levels
+   - Reserve inventory during checkout
+   - Release inventory if payment fails
+
+5. ORDER MANAGEMENT
+   - View order history
+   - Track order status
+   - Cancel order
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 10M users, 1M products
+   - Support 12 orders/sec (peak: 100 orders/sec)
+   - Horizontal scaling of services
+   - Database sharding by user_id/product_id
+
+2. AVAILABILITY
+   - 99.95% uptime
+   - Multi-region deployment
+   - Graceful degradation (show cached products if DB slow)
+
+3. CONSISTENCY
+   - Strong consistency for inventory (prevent overselling)
+   - Strong consistency for payments
+   - Eventual consistency for product catalog
+
+4. LATENCY
+   - Product search: <500ms (p95)
+   - Checkout: <2s (p95)
+   - API response: <200ms (p95)
+
+5. DURABILITY
+   - Orders: Never lose data (replicate to 3+ nodes)
+   - Payments: ACID transactions
+   - Product images: Store in S3
+
+6. SECURITY
+   - HTTPS for all traffic
+   - PCI DSS compliance for payments
+   - Authentication: OAuth 2.0 / JWT
+   - Data encryption at rest and in transit
+   - Rate limiting: 100 requests/min per user
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- Users: 10M
+- Products: 1M
+- Orders/day: 1M
+- Orders/sec: 1M / 86400 = 12 orders/sec
+
+STORAGE:
+- Products: 1M × 10 KB = 10 GB
+- Orders: 1M × 1 KB × 365 = 365 GB/year
+- Users: 10M × 1 KB = 10 GB
+
+COST: ~$50K/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Redis Cache   │  │ ElasticSearch │  │ Payment       │
+│ (Products,    │  │ (Cart,        │  │ (Search)      │  │ Gateway       │
+│  Orders)      │  │  Inventory)   │  │               │  │ (Stripe)      │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: INVENTORY MANAGEMENT (PREVENT OVERSELLING)
+================================================================================
+
+PROBLEM: 100 users try to buy last item in stock
+
+NAIVE APPROACH: Check-then-act
+```
+function addToCart(userId, productId, quantity):
+    product = db.query("SELECT * FROM products WHERE product_id=?", productId)
+    
+    if product.stock >= quantity:
+        db.update("UPDATE products SET stock = stock - ? WHERE product_id=?", quantity, productId)
+        cart.add(userId, productId, quantity)
+        return "Success"
+    else:
+        return "Out of stock"
+```
+PROBLEM: Race condition! Multiple users can pass the check simultaneously.
+
+SOLUTION 1: Pessimistic Locking ⭐
+```
+function addToCart(userId, productId, quantity):
+    transaction.begin()
+    
+    // Lock row
+    product = db.query("SELECT * FROM products WHERE product_id=? FOR UPDATE", productId)
+    
+    if product.stock >= quantity:
+        db.update("UPDATE products SET stock = stock - ? WHERE product_id=?", quantity, productId)
+        cart.add(userId, productId, quantity)
+        transaction.commit()
+        return "Success"
+    else:
+        transaction.rollback()
+        return "Out of stock"
+```
+
+SOLUTION 2: Optimistic Locking
+```
+function addToCart(userId, productId, quantity):
+    product = db.query("SELECT * FROM products WHERE product_id=?", productId)
+    
+    if product.stock < quantity:
+        return "Out of stock"
+    
+    // Update only if stock hasn't changed
+    rowsUpdated = db.update("UPDATE products SET stock = stock - ?, version = version + 1 WHERE product_id=? AND version=? AND stock >= ?",
+                            quantity, productId, product.version, quantity)
+    
+    if rowsUpdated == 1:
+        cart.add(userId, productId, quantity)
+        return "Success"
+    else:
+        return "Out of stock (retry)"
+```
+
+SOLUTION 3: Redis Atomic Decrement ⭐ BEST
+```
+function addToCart(userId, productId, quantity):
+    // Decrement stock in Redis (atomic)
+    newStock = redis.decrby(f"stock:{productId}", quantity)
+    
+    if newStock >= 0:
+        // Success
+        cart.add(userId, productId, quantity)
+        return "Success"
+    else:
+        // Rollback
+        redis.incrby(f"stock:{productId}", quantity)
+        return "Out of stock"
+```
+
+TRADE-OFF:
+- ✅ Fast (Redis is in-memory)
+- ✅ Atomic (no race conditions)
+- ❌ Requires Redis
+
+================================================================================
+DEEP DIVE 2: SHOPPING CART
+================================================================================
+
+APPROACH 1: Session-based (Anonymous users)
+```
+// Store cart in session (cookie)
+session["cart"] = {
+    "product_123": {"quantity": 2, "price": 29.99},
+    "product_456": {"quantity": 1, "price": 49.99}
+}
+```
+
+APPROACH 2: Database (Logged-in users) ⭐
+```
+CREATE TABLE cart_items (
+    cart_item_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    product_id BIGINT,
+    quantity INT,
+    added_at TIMESTAMP,
+    INDEX idx_user (user_id)
+);
+
+function addToCart(userId, productId, quantity):
+    // Check if item already in cart
+    existing = db.query("SELECT * FROM cart_items WHERE user_id=? AND product_id=?", userId, productId)
+    
+    if existing:
+        // Update quantity
+        db.update("UPDATE cart_items SET quantity = quantity + ? WHERE cart_item_id=?", quantity, existing.cart_item_id)
+    else:
+        // Add new item
+        db.insert("INSERT INTO cart_items (user_id, product_id, quantity) VALUES (?, ?, ?)", userId, productId, quantity)
+```
+
+APPROACH 3: Redis (Fast, scalable) ⭐ BEST
+```
+function addToCart(userId, productId, quantity):
+    // Store cart in Redis hash
+    redis.hset(f"cart:{userId}", productId, quantity)
+    
+    // Set expiration (30 days)
+    redis.expire(f"cart:{userId}", 2592000)
+
+function getCart(userId):
+    // Get all items in cart
+    cart = redis.hgetall(f"cart:{userId}")
+    
+    // Get product details
+    products = db.query("SELECT * FROM products WHERE product_id IN (?)", cart.keys())
+    
+    return {
+        productId: {
+            "quantity": cart[productId],
+            "product": products[productId]
+        }
+        for productId in cart
+    }
+```
+
+================================================================================
+DEEP DIVE 3: CHECKOUT FLOW
+================================================================================
+
+CHECKOUT FLOW:
+1. User clicks "Checkout"
+2. Reserve inventory (lock items in cart)
+3. User enters shipping address
+4. User selects payment method
+5. Process payment
+6. Create order
+7. Release inventory (mark as sold)
+8. Send confirmation email
+
+```
+function checkout(userId):
+    // Get cart
+    cart = getCart(userId)
+    
+    // Reserve inventory
+    for productId, item in cart.items():
+        reserved = reserveInventory(productId, item["quantity"])
+        if not reserved:
+            return {"error": f"Product {productId} out of stock"}
+    
+    // Calculate total
+    total = sum(item["quantity"] * item["product"]["price"] for item in cart.values())
+    
+    // Create order (pending)
+    orderId = db.insert("INSERT INTO orders (user_id, total, status) VALUES (?, ?, 'PENDING')", userId, total)
+    
+    // Process payment
+    paymentResult = paymentGateway.charge(userId, total)
+    
+    if paymentResult.success:
+        // Confirm order
+        db.update("UPDATE orders SET status='CONFIRMED', payment_id=? WHERE order_id=?", paymentResult.id, orderId)
+        
+        // Clear cart
+        redis.delete(f"cart:{userId}")
+        
+        // Send confirmation
+        sendEmail(userId, f"Order {orderId} confirmed")
+        
+        return {"order_id": orderId}
+    else:
+        // Release inventory
+        for productId, item in cart.items():
+            releaseInventory(productId, item["quantity"])
+        
+        // Cancel order
+        db.update("UPDATE orders SET status='CANCELLED' WHERE order_id=?", orderId)
+        
+        return {"error": "Payment failed"}
+```
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE products (
+    product_id BIGINT PRIMARY KEY,
+    name VARCHAR(255),
+    description TEXT,
+    price DECIMAL(10,2),
+    stock INT,
+    category VARCHAR(50),
+    INDEX idx_category (category)
+);
+
+CREATE TABLE orders (
+    order_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    total DECIMAL(10,2),
+    status VARCHAR(20),  -- "PENDING", "CONFIRMED", "SHIPPED", "DELIVERED", "CANCELLED"
+    created_at TIMESTAMP,
+    INDEX idx_user (user_id)
+);
+
+CREATE TABLE order_items (
+    order_item_id BIGINT PRIMARY KEY,
+    order_id BIGINT,
+    product_id BIGINT,
+    quantity INT,
+    price DECIMAL(10,2),
+    INDEX idx_order (order_id)
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. ADD TO CART
+POST /api/cart/items
+{"product_id": "prod_123", "quantity": 2}
+Response (201): {"cart_id": "cart_456", "total_items": 3}
+
+2. GET CART
+GET /api/cart
+Response (200): {"items": [...], "total": 99.98}
+
+3. CHECKOUT
+POST /api/orders/checkout
+{"payment_method": "credit_card", "shipping_address": {...}}
+Response (201): {"order_id": "order_789", "total": 99.98, "status": "confirmed"}
+
+4. GET ORDER
+GET /api/orders/order_789
+Response (200): {"order_id": "order_789", "status": "shipped", "items": [...]}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 402 Payment Required, 409 Out of Stock
+
+INTERVIEW Q&A:
+Q: How do you prevent overselling?
+A: Redis atomic decrement (DECRBY) or pessimistic locking (SELECT FOR UPDATE)
+
+Q: How do you handle cart?
+A: Redis hash for fast access, persist to DB for logged-in users
+
+Q: What API endpoints?
+A: POST /api/cart/items, GET /api/cart, POST /api/orders/checkout, GET /api/orders/:id
+
+COST: ~$50K/month for 10M users, 1M orders/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

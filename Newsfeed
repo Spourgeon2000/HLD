@@ -1,0 +1,356 @@
+================================================================================
+NEWSFEED - SOCIAL MEDIA FEED SYSTEM
+================================================================================
+🟡 LEVEL 2 - MEDIUM (Feed generation, ranking, fan-out)
+
+PROBLEM: Build newsfeed system like Facebook/Instagram feed
+- Show posts from friends/followed users
+- Rank by relevance (not just chronological)
+- Handle 1B users, 10B posts/day
+
+KEY CHALLENGES:
+1. FEED GENERATION: Generate personalized feed for 1B users
+2. RANKING: Rank posts by relevance (engagement, recency, relationship)
+3. FAN-OUT: User with 5K friends posts → update 5K feeds
+4. SCALABILITY: 10B posts/day = 116K posts/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. FEED GENERATION ⭐ CORE
+   - Show posts from friends/followed users
+   - Infinite scroll (pagination)
+   - Pull-to-refresh
+
+2. RANKING
+   - Rank by engagement (likes, comments, shares)
+   - Rank by recency (newer posts first)
+   - Rank by relationship (close friends first)
+
+3. POST CREATION
+   - Create post (text, images, videos)
+   - Like/comment/share post
+   - Tag friends
+
+4. FILTERING
+   - Filter by post type (photos, videos, links)
+   - Hide posts from specific users
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 1B users, 500M daily active
+   - Support 116K posts/sec, 116K feed views/sec
+   - Horizontal scaling of services
+   - Database sharding by user_id
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Multi-region deployment
+   - Graceful degradation (show cached feed if DB slow)
+
+3. CONSISTENCY
+   - Eventual consistency for feed (acceptable 5s delay)
+   - Strong consistency for posts (prevent duplicate posts)
+
+4. LATENCY
+   - Feed generation: <500ms (p95)
+   - Post creation: <200ms (p95)
+   - Like/comment: <100ms (p95)
+
+5. DURABILITY
+   - Posts: Never lose data (replicate to 3+ nodes)
+   - Images/videos: Store in S3
+
+6. SECURITY
+   - HTTPS for all traffic
+   - Authentication: OAuth 2.0 / JWT
+   - Privacy controls (public, friends, private)
+   - Rate limiting: 100 posts/hour per user
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- Users: 1B
+- Active daily: 500M (50%)
+- Posts/day: 10B
+- Posts/sec: 10B / 86400 = 116K posts/sec
+- Feed views/day: 500M users × 20 views = 10B views/day
+- Feed views/sec: 10B / 86400 = 116K views/sec
+
+STORAGE:
+- Posts: 10B × 1 KB × 365 = 3.65 PB/year
+
+COST: ~$500K/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Cassandra     │  │ Redis Cache   │  │ Kafka         │  │ ML Service    │
+│ (Posts)       │  │ (Feeds)       │  │ (Events)      │  │ (Ranking)     │
+└───────────────┘  └───────────────┘  └───────┬───────┘  └───────────────┘
+                                              │
+                                              ▼
+                                     ┌───────────────┐
+                                     │ Fan-out       │
+                                     │ Workers       │
+                                     └───────────────┘
+
+================================================================================
+DEEP DIVE 1: FEED GENERATION (FAN-OUT)
+================================================================================
+
+APPROACH: Hybrid Fan-out (Facebook's approach) ⭐
+
+WHEN USER POSTS:
+```
+function createPost(userId, content):
+    postId = generateId()
+    
+    // Store post
+    db.insert("INSERT INTO posts (post_id, user_id, content, created_at) VALUES (?, ?, ?, ?)",
+              postId, userId, content, now())
+    
+    // Get friends
+    friends = db.query("SELECT friend_id FROM friendships WHERE user_id=?", userId)
+    
+    // Fan-out strategy
+    if len(friends) < 5000:
+        // Regular user: Fan-out on write (push to all friends' feeds)
+        for friendId in friends:
+            redis.zadd(f"feed:{friendId}", postId, now())
+            redis.zremrangebyrank(f"feed:{friendId}", 0, -1001)  // Keep top 1000
+    else:
+        // Celebrity: Fan-out on read (don't push)
+        redis.sadd("celebrities", userId)
+    
+    // Publish event for ranking
+    kafka.publish("post.created", {postId, userId})
+```
+
+WHEN USER REQUESTS FEED:
+```
+function getFeed(userId, page=0, pageSize=20):
+    // Get pre-computed feed (from regular friends)
+    postIds = redis.zrevrange(f"feed:{userId}", page * pageSize, (page + 1) * pageSize - 1)
+    
+    // Get posts from celebrities (on-demand)
+    celebrities = db.query("SELECT friend_id FROM friendships WHERE user_id=? AND friend_id IN (?)", 
+                           userId, redis.smembers("celebrities"))
+    
+    celebrityPosts = db.query("SELECT * FROM posts WHERE user_id IN (?) ORDER BY created_at DESC LIMIT ?",
+                              celebrities, pageSize)
+    
+    // Merge and rank
+    allPosts = merge(postIds, celebrityPosts)
+    rankedPosts = rankPosts(allPosts, userId)
+    
+    return rankedPosts[:pageSize]
+```
+
+================================================================================
+DEEP DIVE 2: RANKING ALGORITHM
+================================================================================
+
+PROBLEM: Rank posts by relevance (not just chronological)
+
+SIGNALS:
+1. Engagement: likes, comments, shares
+2. Recency: newer posts ranked higher
+3. Relationship: close friends ranked higher
+4. Content type: user prefers videos over text
+5. Past interactions: user often likes posts from specific friend
+
+RANKING FORMULA:
+```
+function calculateScore(post, userId):
+    // Engagement score
+    engagementScore = log(post.likes + post.comments * 2 + post.shares * 3)
+    
+    // Recency score (decay over time)
+    age = now() - post.created_at
+    recencyScore = 1 / (age + 1)
+    
+    // Relationship score
+    relationship = db.query("SELECT relationship_strength FROM friendships WHERE user_id=? AND friend_id=?", 
+                            userId, post.user_id)
+    relationshipScore = relationship.strength  // 0-1
+    
+    // Content type score
+    userPreference = mlModel.getUserPreference(userId)
+    contentScore = userPreference.get(post.type, 0.5)  // 0-1
+    
+    // Combine scores (weighted)
+    score = (
+        engagementScore * 0.3 +
+        recencyScore * 0.2 +
+        relationshipScore * 0.3 +
+        contentScore * 0.2
+    )
+    
+    return score
+```
+
+ML-BASED RANKING (Facebook's approach):
+```
+function rankPosts(posts, userId):
+    // Get user features
+    userFeatures = mlModel.getUserFeatures(userId)
+    
+    // Get post features
+    postFeatures = [mlModel.getPostFeatures(post) for post in posts]
+    
+    // Predict engagement probability
+    scores = mlModel.predict(userFeatures, postFeatures)
+    
+    // Sort by score
+    rankedPosts = sortByScore(posts, scores)
+    
+    return rankedPosts
+```
+
+================================================================================
+DEEP DIVE 3: FEED CACHING
+================================================================================
+
+PROBLEM: 116K feed views/sec, can't query database every time
+
+SOLUTION: Multi-layer caching ⭐
+
+LAYER 1: Redis (Hot feeds)
+```
+// Cache top 1000 posts for each user
+redis.zadd(f"feed:{userId}", postId, score)
+```
+
+LAYER 2: CDN (Static content)
+```
+// Cache rendered feed HTML/JSON at CDN
+cdn.cache(f"/feed/{userId}", feedHTML, ttl=60)
+```
+
+LAYER 3: Application cache (In-memory)
+```
+// Cache frequently accessed data
+appCache.set(f"user:{userId}", userData, ttl=300)
+```
+
+CACHE INVALIDATION:
+```
+// When friend posts
+function onPostCreated(postId, userId):
+    // Invalidate feeds of all friends
+    friends = db.query("SELECT friend_id FROM friendships WHERE user_id=?", userId)
+    
+    for friendId in friends:
+        redis.delete(f"feed:{friendId}")
+        cdn.purge(f"/feed/{friendId}")
+```
+
+TRADE-OFF:
+- ✅ Fast (serve from cache)
+- ❌ Stale data (cache invalidation complexity)
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE posts (
+    post_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    content TEXT,
+    type VARCHAR(20),  -- "TEXT", "PHOTO", "VIDEO", "LINK"
+    likes_count INT,
+    comments_count INT,
+    shares_count INT,
+    created_at TIMESTAMP,
+    INDEX idx_user_time (user_id, created_at DESC)
+);
+
+CREATE TABLE friendships (
+    user_id BIGINT,
+    friend_id BIGINT,
+    relationship_strength DECIMAL(3,2),  -- 0-1
+    created_at TIMESTAMP,
+    PRIMARY KEY (user_id, friend_id),
+    INDEX idx_friend (friend_id)
+);
+
+CREATE TABLE engagements (
+    engagement_id BIGINT PRIMARY KEY,
+    post_id BIGINT,
+    user_id BIGINT,
+    type VARCHAR(20),  -- "LIKE", "COMMENT", "SHARE"
+    created_at TIMESTAMP,
+    INDEX idx_post (post_id),
+    INDEX idx_user (user_id)
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. CREATE POST
+POST /api/posts
+{"text": "Hello world!", "media_url": "https://cdn.example.com/photo.jpg"}
+Response (201): {"post_id": "post_123", "created_at": "2024-01-01T00:00:00Z"}
+
+2. GET FEED
+GET /api/feed?limit=20&cursor=abc123
+Response (200): {"posts": [...], "next_cursor": "xyz789"}
+
+3. LIKE POST
+POST /api/posts/post_123/like
+Response (200): {"liked": true, "likes_count": 101}
+
+4. COMMENT ON POST
+POST /api/posts/post_123/comments
+{"text": "Great post!"}
+Response (201): {"comment_id": "comment_456"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you generate the feed?
+A: Hybrid fan-out - regular users: fan-out on write (push to followers' feeds),
+   celebrities: fan-out on read (pull when user requests feed)
+
+Q: How do you rank posts?
+A: Engagement score + recency score + relationship score + content type score
+
+Q: What API endpoints?
+A: POST /api/posts, GET /api/feed, POST /api/posts/:id/like, POST /api/posts/:id/comments
+
+COST: ~$500K/month for 1B users, 10B posts/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

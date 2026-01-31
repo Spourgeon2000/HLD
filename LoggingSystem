@@ -1,0 +1,381 @@
+================================================================================
+LOGGING SYSTEM - CENTRALIZED LOG AGGREGATION
+================================================================================
+🟢 LEVEL 1 - EASY (Log collection, aggregation, search)
+
+PROBLEM: Collect and analyze logs from distributed services
+- Collect logs from multiple services
+- Centralized storage and search
+- Real-time log streaming
+- Handle 1M logs/sec
+
+KEY CHALLENGES:
+1. COLLECTION: Collect logs from 1000s of servers
+2. AGGREGATION: Centralize logs for search
+3. SCALABILITY: 1M logs/sec
+4. SEARCH: Fast log search and filtering
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. LOG COLLECTION ⭐ CORE
+   - Collect logs from services
+   - Support multiple log levels (DEBUG, INFO, WARN, ERROR)
+   - Structured logging (JSON)
+
+2. AGGREGATION
+   - Centralize logs from all services
+   - Parse and index logs
+
+3. SEARCH & FILTERING
+   - Search logs by keyword, service, time range
+   - Filter by log level, service name
+
+4. REAL-TIME STREAMING
+   - Stream logs in real-time
+   - Tail logs (like `tail -f`)
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 1M logs/sec
+   - Support 1000+ services
+   - Horizontal scaling (Kafka partitions, ElasticSearch shards)
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Replication (Kafka 3x, ElasticSearch 2x)
+   - Graceful degradation (buffer logs if ElasticSearch slow)
+
+3. LATENCY
+   - Log ingestion: <100ms (p95)
+   - Search query: <1s (p95)
+   - Real-time streaming: <500ms delay
+
+4. DURABILITY
+   - Logs stored for 30 days (hot storage)
+   - Archive to S3 for 1 year (cold storage)
+   - Never lose logs (Kafka persistence)
+
+5. CONSISTENCY
+   - Eventual consistency (acceptable for logs)
+   - Logs may appear out of order
+
+6. SECURITY
+   - TLS for log transmission
+   - Access control per service
+   - Mask sensitive data (passwords, tokens)
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Services    │
+                    │  (Generate   │
+                    │   Logs)      │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Log Shippers         │
+              │   (Filebeat/Fluentd)   │
+              └────────────┬───────────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Message Queue        │
+              │   (Kafka)              │
+              └────────────┬───────────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Log Processors       │
+              │   (Logstash)           │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ ElasticSearch │  │ S3 (Archive)  │  │ Kibana        │
+│ (Search)      │  │               │  │ (Visualization)│
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+STRUCTURED LOGGING:
+```python
+import json
+import logging
+from datetime import datetime
+
+class StructuredLogger:
+    def __init__(self, serviceName):
+        self.serviceName = serviceName
+        self.logger = logging.getLogger(serviceName)
+    
+    def log(self, level, message, **kwargs):
+        logEntry = {
+            "timestamp": datetime.utcnow().isoformat(),
+            "service": self.serviceName,
+            "level": level,
+            "message": message,
+            **kwargs
+        }
+        
+        // Print as JSON
+        print(json.dumps(logEntry))
+        
+        // Also send to log aggregator
+        self.sendToAggregator(logEntry)
+    
+    def info(self, message, **kwargs):
+        self.log("INFO", message, **kwargs)
+    
+    def error(self, message, **kwargs):
+        self.log("ERROR", message, **kwargs)
+    
+    def warn(self, message, **kwargs):
+        self.log("WARN", message, **kwargs)
+    
+    def debug(self, message, **kwargs):
+        self.log("DEBUG", message, **kwargs)
+    
+    def sendToAggregator(self, logEntry):
+        // Send to Kafka
+        kafka.publish("logs", logEntry)
+
+# Usage
+logger = StructuredLogger("user-service")
+
+logger.info("User logged in", user_id=123, ip="192.168.1.1")
+logger.error("Database connection failed", error="Connection timeout", retry_count=3)
+```
+
+OUTPUT:
+```json
+{
+  "timestamp": "2024-01-15T10:30:00.000Z",
+  "service": "user-service",
+  "level": "INFO",
+  "message": "User logged in",
+  "user_id": 123,
+  "ip": "192.168.1.1"
+}
+```
+
+================================================================================
+LOG AGGREGATION
+================================================================================
+
+LOG PROCESSOR (Logstash):
+```python
+class LogProcessor:
+    def __init__(self, elasticsearch):
+        self.elasticsearch = elasticsearch
+    
+    def process(self, logEntry):
+        // Parse log entry
+        parsed = self.parse(logEntry)
+        
+        // Enrich with metadata
+        enriched = self.enrich(parsed)
+        
+        // Index in ElasticSearch
+        self.elasticsearch.index(
+            index=f"logs-{enriched['service']}-{enriched['date']}",
+            body=enriched
+        )
+    
+    def parse(self, logEntry):
+        // Parse JSON log
+        return json.loads(logEntry)
+    
+    def enrich(self, logEntry):
+        // Add metadata
+        logEntry["date"] = logEntry["timestamp"][:10]  // YYYY-MM-DD
+        logEntry["hour"] = logEntry["timestamp"][11:13]  // HH
+        
+        return logEntry
+
+# Kafka consumer
+def consumeLogs():
+    consumer = kafka.consumer("logs")
+    
+    for message in consumer:
+        processor.process(message.value)
+```
+
+================================================================================
+LOG SEARCH
+================================================================================
+
+```python
+class LogSearcher:
+    def __init__(self, elasticsearch):
+        self.elasticsearch = elasticsearch
+    
+    def search(self, query, service=None, level=None, startTime=None, endTime=None, limit=100):
+        // Build ElasticSearch query
+        esQuery = {
+            "query": {
+                "bool": {
+                    "must": []
+                }
+            },
+            "sort": [{"timestamp": "desc"}],
+            "size": limit
+        }
+        
+        // Add filters
+        if query:
+            esQuery["query"]["bool"]["must"].append({
+                "match": {"message": query}
+            })
+        
+        if service:
+            esQuery["query"]["bool"]["must"].append({
+                "term": {"service": service}
+            })
+        
+        if level:
+            esQuery["query"]["bool"]["must"].append({
+                "term": {"level": level}
+            })
+        
+        if startTime or endTime:
+            timeRange = {}
+            if startTime:
+                timeRange["gte"] = startTime
+            if endTime:
+                timeRange["lte"] = endTime
+            
+            esQuery["query"]["bool"]["must"].append({
+                "range": {"timestamp": timeRange}
+            })
+        
+        // Execute search
+        results = self.elasticsearch.search(index="logs-*", body=esQuery)
+        
+        return [hit["_source"] for hit in results["hits"]["hits"]]
+
+# Usage
+searcher = LogSearcher(elasticsearch)
+
+# Search for errors in user-service in last hour
+logs = searcher.search(
+    query="database",
+    service="user-service",
+    level="ERROR",
+    startTime="2024-01-15T09:00:00Z",
+    endTime="2024-01-15T10:00:00Z"
+)
+```
+
+================================================================================
+REAL-TIME LOG STREAMING
+================================================================================
+
+```python
+class LogStreamer:
+    def __init__(self):
+        self.subscribers = []
+    
+    def subscribe(self, callback):
+        self.subscribers.append(callback)
+    
+    def stream(self, logEntry):
+        for callback in self.subscribers:
+            callback(logEntry)
+
+# WebSocket server for real-time logs
+@websocket.route("/logs/stream")
+def streamLogs(ws):
+    def sendToClient(logEntry):
+        ws.send(json.dumps(logEntry))
+    
+    streamer.subscribe(sendToClient)
+    
+    while True:
+        // Keep connection alive
+        time.sleep(1)
+```
+
+================================================================================
+LOG RETENTION & ARCHIVAL
+================================================================================
+
+```python
+class LogArchiver:
+    def __init__(self, elasticsearch, s3):
+        self.elasticsearch = elasticsearch
+        self.s3 = s3
+    
+    def archive(self):
+        // Archive logs older than 30 days
+        cutoffDate = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
+        
+        // Get old indices
+        indices = self.elasticsearch.indices.get(f"logs-*-{cutoffDate}*")
+        
+        for index in indices:
+            // Export to S3
+            logs = self.elasticsearch.search(index=index, size=10000)
+            
+            s3Key = f"logs/{index}.json.gz"
+            self.s3.put(s3Key, gzip.compress(json.dumps(logs).encode()))
+            
+            // Delete from ElasticSearch
+            self.elasticsearch.indices.delete(index=index)
+            
+            print(f"Archived {index} to S3")
+
+# Run daily
+def archiveDaily():
+    while True:
+        archiver.archive()
+        time.sleep(86400)  // 24 hours
+```
+
+================================================================================
+COST ESTIMATION
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEND LOG
+POST /api/logs
+{"level": "error", "message": "Database connection failed", "timestamp": "2024-01-01T00:00:00Z"}
+Response (201): {"log_id": "log_123"}
+
+2. SEARCH LOGS
+GET /api/logs/search?q=error&start_time=2024-01-01T00:00:00Z&end_time=2024-01-02T00:00:00Z
+Response (200): {"logs": [...], "total": 1500}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request
+
+INTERVIEW Q&A:
+Q: How do you handle 1M logs/sec?
+A: Kafka for ingestion, ElasticSearch for indexing, S3 for archival
+
+Q: How do you search logs?
+A: ElasticSearch full-text search with inverted index
+
+Q: What API endpoints?
+A: POST /api/logs, GET /api/logs/search
+
+COST:
+- ElasticSearch: 10 nodes (r5.2xlarge) - $10K/month
+- Kafka: 5 nodes (m5.large) - $500/month
+- S3 (archive): 100 TB - $2.3K/month
+- Total: ~$13K/month for 1M logs/sec
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

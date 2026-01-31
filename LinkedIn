@@ -1,0 +1,336 @@
+================================================================================
+LINKEDIN - PROFESSIONAL NETWORKING PLATFORM
+================================================================================
+🟡 LEVEL 2 - MEDIUM (Social graph, feed, connections, job search)
+
+PROBLEM: Build professional networking platform like LinkedIn
+- Users create profiles, connect with others
+- News feed (posts from connections)
+- Job search and recommendations
+- Handle 900M users, 100M posts/day
+
+KEY CHALLENGES:
+1. SOCIAL GRAPH: Store 900M users, billions of connections
+2. FEED GENERATION: Show posts from connections
+3. JOB RECOMMENDATIONS: Match users to jobs
+4. SEARCH: Search users, companies, jobs
+5. SCALABILITY: 900M users, 100M posts/day
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. PROFILE ⭐ CORE
+   - Create/update profile (name, headline, experience, education)
+   - Upload profile photo
+   - Add skills, endorsements
+
+2. CONNECTIONS
+   - Send connection request
+   - Accept/reject request
+   - View connections (1st, 2nd, 3rd degree)
+
+3. FEED
+   - Post updates (text, images, links)
+   - Like/comment on posts
+   - View feed (posts from connections)
+
+4. JOB SEARCH
+   - Search jobs by title, location, company
+   - Apply to jobs
+   - Job recommendations
+
+5. MESSAGING
+   - Send messages to connections
+   - Group messaging
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 900M users, 300M daily active
+   - Support 1.2K posts/sec
+   - Manage 225B connections
+   - Horizontal scaling of services
+   - Database sharding by user_id
+
+2. AVAILABILITY
+   - 99.9% uptime
+   - Multi-region deployment
+   - Graceful degradation (show cached feed if DB slow)
+
+3. CONSISTENCY
+   - Eventual consistency for feed (acceptable 5s delay)
+   - Strong consistency for connections (prevent duplicate requests)
+
+4. LATENCY
+   - Feed generation: <500ms (p95)
+   - Profile page: <200ms (p95)
+   - Search: <300ms (p95)
+
+5. DURABILITY
+   - Profiles: Never lose data (replicate to 3+ nodes)
+   - Posts: Store for lifetime
+   - Messages: Store for 1 year
+
+6. SECURITY
+   - HTTPS for all traffic
+   - Authentication: OAuth 2.0 / JWT
+   - Privacy controls (public, connections only, private)
+   - Rate limiting: 100 requests/min per user
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- Users: 900M
+- Active daily: 300M (33%)
+- Posts/day: 100M
+- Posts/sec: 100M / 86400 = 1.2K posts/sec
+- Connections per user: 500 (average)
+- Total connections: 900M × 500 / 2 = 225B
+
+STORAGE:
+- Users: 900M × 10 KB = 9 TB
+- Connections: 225B × 16 bytes = 3.6 TB
+- Posts: 100M × 1 KB × 365 = 36.5 TB/year
+
+COST: ~$200K/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Neo4j         │  │ Redis Cache   │  │ ElasticSearch │
+│ (Users, Posts)│  │ (Graph DB)    │  │ (Feed)        │  │ (Search)      │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: SOCIAL GRAPH (CONNECTIONS)
+================================================================================
+
+PROBLEM: Store 900M users, 225B connections
+
+APPROACH 1: Relational Database
+```sql
+CREATE TABLE connections (
+    user_id_1 BIGINT,
+    user_id_2 BIGINT,
+    created_at TIMESTAMP,
+    PRIMARY KEY (user_id_1, user_id_2),
+    INDEX idx_user_2 (user_id_2)
+);
+
+-- Get 1st degree connections
+SELECT user_id_2 FROM connections WHERE user_id_1 = ?
+
+-- Get 2nd degree connections
+SELECT c2.user_id_2 FROM connections c1
+JOIN connections c2 ON c1.user_id_2 = c2.user_id_1
+WHERE c1.user_id_1 = ? AND c2.user_id_2 != ?
+```
+TRADE-OFF: ✅ Simple, ❌ Slow for multi-hop queries
+
+APPROACH 2: Graph Database (Neo4j) ⭐ STANDARD
+```
+// Create connection
+CREATE (u1:User {id: 123})-[:CONNECTED_TO]->(u2:User {id: 456})
+
+// Get 1st degree connections
+MATCH (u:User {id: 123})-[:CONNECTED_TO]->(connection)
+RETURN connection
+
+// Get 2nd degree connections
+MATCH (u:User {id: 123})-[:CONNECTED_TO*2]->(connection)
+RETURN connection
+
+// Get 3rd degree connections
+MATCH (u:User {id: 123})-[:CONNECTED_TO*3]->(connection)
+RETURN connection
+```
+TRADE-OFF: ✅ Fast multi-hop queries, ✅ Optimized for graphs, ❌ More complex
+
+================================================================================
+DEEP DIVE 2: FEED GENERATION
+================================================================================
+
+PROBLEM: Show posts from connections
+
+APPROACH: Hybrid Fan-out (similar to Instagram/Twitter)
+```
+// When user posts
+function createPost(userId, content):
+    postId = generateId()
+    
+    // Store post
+    db.insert("INSERT INTO posts (post_id, user_id, content, created_at) VALUES (?, ?, ?, ?)",
+              postId, userId, content, now())
+    
+    // Get connections
+    connections = graphDB.query("MATCH (u:User {id: ?})-[:CONNECTED_TO]->(c) RETURN c.id", userId)
+    
+    // Fan-out to connections (if < 10K connections)
+    if len(connections) < 10000:
+        for connectionId in connections:
+            redis.lpush(f"feed:{connectionId}", postId)
+            redis.ltrim(f"feed:{connectionId}", 0, 999)  // Keep top 1000
+    else:
+        // Influencer: Don't fan-out, fetch on-demand
+        redis.sadd("influencers", userId)
+
+// When user requests feed
+function getFeed(userId):
+    // Get pre-computed feed
+    postIds = redis.lrange(f"feed:{userId}", 0, 19)
+    
+    // Get posts from influencers (on-demand)
+    influencers = graphDB.query("MATCH (u:User {id: ?})-[:CONNECTED_TO]->(i) WHERE i.id IN ? RETURN i.id", userId, redis.smembers("influencers"))
+    
+    influencerPosts = db.query("SELECT * FROM posts WHERE user_id IN (?) ORDER BY created_at DESC LIMIT 20", influencers)
+    
+    // Merge and sort
+    allPosts = merge(postIds, influencerPosts)
+    return allPosts[:20]
+```
+
+================================================================================
+DEEP DIVE 3: JOB RECOMMENDATIONS
+================================================================================
+
+PROBLEM: Recommend relevant jobs to users
+
+APPROACH: Collaborative Filtering + Content-Based
+```
+function getJobRecommendations(userId):
+    // Get user's profile
+    user = db.query("SELECT * FROM users WHERE user_id=?", userId)
+    
+    // Content-based: Match skills
+    jobsBySkills = db.query("SELECT * FROM jobs WHERE skills && ? ORDER BY created_at DESC LIMIT 100", user.skills)
+    
+    // Collaborative filtering: Find similar users
+    similarUsers = mlModel.findSimilarUsers(userId)
+    
+    // Get jobs applied by similar users
+    jobsBySimilarUsers = db.query("SELECT job_id, COUNT(*) as score FROM applications WHERE user_id IN (?) GROUP BY job_id ORDER BY score DESC LIMIT 100", similarUsers)
+    
+    // Combine and rank
+    recommendations = combine(jobsBySkills, jobsBySimilarUsers)
+    return recommendations[:20]
+```
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE users (
+    user_id BIGINT PRIMARY KEY,
+    name VARCHAR(255),
+    headline VARCHAR(500),
+    location VARCHAR(100),
+    skills TEXT[],  -- Array of skills
+    created_at TIMESTAMP
+);
+
+CREATE TABLE posts (
+    post_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    content TEXT,
+    likes_count INT,
+    comments_count INT,
+    created_at TIMESTAMP,
+    INDEX idx_user_time (user_id, created_at DESC)
+);
+
+CREATE TABLE jobs (
+    job_id BIGINT PRIMARY KEY,
+    company_id BIGINT,
+    title VARCHAR(255),
+    location VARCHAR(100),
+    skills TEXT[],
+    created_at TIMESTAMP,
+    INDEX idx_skills (skills)
+);
+
+CREATE TABLE applications (
+    application_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    job_id BIGINT,
+    status VARCHAR(20),
+    created_at TIMESTAMP,
+    INDEX idx_user (user_id),
+    INDEX idx_job (job_id)
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. CREATE POST
+POST /api/posts
+{
+  "text": "Excited to announce...",
+  "media_url": "https://cdn.linkedin.com/photo.jpg"
+}
+Response (201): {"post_id": "post_123", "created_at": "2024-01-01T00:00:00Z"}
+
+2. GET FEED
+GET /api/feed?limit=20&cursor=abc123
+Response (200): {"posts": [...], "next_cursor": "xyz789"}
+
+3. SEND CONNECTION REQUEST
+POST /api/connections/request
+{"user_id": "user_456"}
+Response (201): {"request_id": "req_123", "status": "pending"}
+
+4. SEARCH JOBS
+GET /api/jobs/search?q=software+engineer&location=san+francisco
+Response (200): {"jobs": [...], "total": 1500}
+
+5. APPLY TO JOB
+POST /api/jobs/job_123/apply
+{"resume_url": "https://cdn.linkedin.com/resume.pdf"}
+Response (201): {"application_id": "app_456"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 401 Unauthorized, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you generate the feed?
+A: Fan-out on write - when user posts, write to all followers' feeds (Redis)
+
+Q: How do you store connections?
+A: Graph database (Neo4j) or adjacency list in PostgreSQL
+
+Q: What API endpoints?
+A: POST /api/posts, GET /api/feed, POST /api/connections/request,
+   GET /api/jobs/search, POST /api/jobs/:id/apply
+
+COST: ~$200K/month for 900M users, 100M posts/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

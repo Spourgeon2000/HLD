@@ -1,0 +1,391 @@
+================================================================================
+WEB CRAWLER - DISTRIBUTED WEB SCRAPING SYSTEM
+================================================================================
+🟠 LEVEL 3 - CORE HARD (BFS/DFS, politeness, deduplication, distributed)
+
+PROBLEM: Build web crawler like Googlebot
+- Crawl billions of web pages
+- Respect robots.txt
+- Avoid duplicate URLs
+- Handle 1000 pages/sec
+
+KEY CHALLENGES:
+1. SCALE: Billions of URLs to crawl
+2. POLITENESS: Don't overload servers (rate limiting per domain)
+3. DEDUPLICATION: Don't crawl same URL twice
+4. FRESHNESS: Re-crawl pages periodically
+5. DISTRIBUTED: Multiple crawler workers
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. CRAWLING ⭐ CORE
+   - Start with seed URLs
+   - Extract links from pages
+   - Follow links (BFS or DFS)
+   - Store page content
+
+2. POLITENESS
+   - Respect robots.txt
+   - Rate limit per domain (1 request/second)
+   - User-agent identification
+
+3. DEDUPLICATION
+   - Don't crawl same URL twice
+   - URL normalization (http://example.com = http://example.com/)
+
+4. PRIORITIZATION
+   - Crawl important pages first (PageRank)
+   - Re-crawl frequently updated pages
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Crawl 10B pages
+   - Process 1000 pages/sec
+   - Horizontal scaling (distributed crawlers)
+
+2. THROUGHPUT
+   - 1000 pages/sec × 100 KB = 100 MB/sec
+   - Network bandwidth: 1 Gbps
+
+3. POLITENESS
+   - Rate limit: 1 request/sec per domain
+   - Respect robots.txt
+   - Avoid overloading servers
+
+4. RELIABILITY
+   - Retry failed requests (3 attempts)
+   - Handle timeouts (30s)
+   - Resume from checkpoint on crash
+
+5. DURABILITY
+   - Store crawled pages in S3
+   - Store metadata in database
+   - Never lose crawled data
+
+6. EFFICIENCY
+   - Deduplication (skip duplicate URLs)
+   - Prioritize important pages (PageRank)
+   - Incremental crawling (only changed pages)
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- URLs to crawl: 10B
+- Pages/sec: 1000
+- Average page: 100 KB
+- Storage: 10B × 100 KB = 1 PB
+
+COST: ~$50K/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Seed URLs   │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   URL Frontier         │
+              │   (Priority Queue)     │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Crawler 1     │  │ Crawler 2     │  │ Crawler 3     │
+│ (Worker)      │  │ (Worker)      │  │ (Worker)      │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ URL Seen      │  │ Content Store │  │ Metadata DB   │  │ robots.txt    │
+│ (Bloom Filter)│  │ (S3)          │  │ (PostgreSQL)  │  │ Cache (Redis) │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: URL FRONTIER (PRIORITY QUEUE)
+================================================================================
+
+PROBLEM: Which URL to crawl next?
+
+APPROACH 1: FIFO Queue (BFS)
+```
+class URLFrontier:
+    def __init__(self):
+        self.queue = deque()
+    
+    def add(self, url):
+        self.queue.append(url)
+    
+    def get(self):
+        return self.queue.popleft()
+```
+TRADE-OFF: ✅ Simple, ❌ No prioritization
+
+APPROACH 2: Priority Queue ⭐
+```
+class URLFrontier:
+    def __init__(self):
+        self.heap = []  // Min heap
+    
+    def add(self, url, priority):
+        heapq.heappush(self.heap, (priority, url))
+    
+    def get(self):
+        priority, url = heapq.heappop(self.heap)
+        return url
+```
+TRADE-OFF: ✅ Prioritization, ❌ More complex
+
+APPROACH 3: Per-Domain Queue (Politeness) ⭐ BEST
+```
+class URLFrontier:
+    def __init__(self):
+        self.domainQueues = {}  // domain → queue
+        self.lastCrawlTime = {}  // domain → timestamp
+    
+    def add(self, url):
+        domain = extractDomain(url)
+        if domain not in self.domainQueues:
+            self.domainQueues[domain] = deque()
+        self.domainQueues[domain].append(url)
+    
+    def get(self):
+        // Find domain that can be crawled (1 second since last crawl)
+        for domain, queue in self.domainQueues.items():
+            if now() - self.lastCrawlTime.get(domain, 0) >= 1:
+                url = queue.popleft()
+                self.lastCrawlTime[domain] = now()
+                return url
+        
+        return None  // No domain ready
+```
+TRADE-OFF: ✅ Politeness (rate limit per domain), ✅ Scalable
+
+================================================================================
+DEEP DIVE 2: DEDUPLICATION
+================================================================================
+
+PROBLEM: Don't crawl same URL twice
+
+APPROACH 1: Hash Set
+```
+class URLDeduplicator:
+    def __init__(self):
+        self.seen = set()
+    
+    def isSeen(self, url):
+        return url in self.seen
+    
+    def markSeen(self, url):
+        self.seen.add(url)
+```
+TRADE-OFF: ✅ Accurate, ❌ Memory intensive (10B URLs × 100 bytes = 1 TB)
+
+APPROACH 2: Bloom Filter ⭐ STANDARD
+```
+class URLDeduplicator:
+    def __init__(self, size=10000000000, numHashes=3):
+        self.bloomFilter = BloomFilter(size, numHashes)
+    
+    def isSeen(self, url):
+        return self.bloomFilter.contains(url)
+    
+    def markSeen(self, url):
+        self.bloomFilter.add(url)
+```
+TRADE-OFF: ✅ Memory efficient (1% of hash set), ❌ False positives (1%)
+
+APPROACH 3: URL Normalization
+```
+function normalizeURL(url):
+    // Remove trailing slash
+    url = url.rstrip("/")
+    
+    // Convert to lowercase
+    url = url.lower()
+    
+    // Remove default port
+    url = url.replace(":80/", "/")
+    
+    // Sort query parameters
+    url = sortQueryParams(url)
+    
+    return url
+```
+
+================================================================================
+DEEP DIVE 3: POLITENESS (ROBOTS.TXT)
+================================================================================
+
+ROBOTS.TXT:
+```
+User-agent: *
+Disallow: /admin/
+Disallow: /private/
+Crawl-delay: 1
+
+User-agent: Googlebot
+Disallow: /temp/
+```
+
+IMPLEMENTATION:
+```
+class RobotsTxtParser:
+    def __init__(self):
+        self.cache = {}  // domain → rules
+    
+    def canCrawl(self, url, userAgent):
+        domain = extractDomain(url)
+        
+        // Check cache
+        if domain not in self.cache:
+            // Fetch robots.txt
+            robotsTxt = http.get(f"{domain}/robots.txt")
+            self.cache[domain] = parseRobotsTxt(robotsTxt, userAgent)
+        
+        rules = self.cache[domain]
+        
+        // Check if URL is disallowed
+        for disallowedPath in rules.disallow:
+            if url.startswith(disallowedPath):
+                return False
+        
+        return True
+```
+
+================================================================================
+CRAWLER IMPLEMENTATION
+================================================================================
+
+```python
+class WebCrawler:
+    def __init__(self):
+        self.frontier = URLFrontier()
+        self.deduplicator = URLDeduplicator()
+        self.robotsParser = RobotsTxtParser()
+    
+    def crawl(self, seedURLs):
+        // Add seed URLs
+        for url in seedURLs:
+            self.frontier.add(url)
+        
+        while True:
+            url = self.frontier.get()
+            
+            if not url:
+                break
+            
+            // Check if already crawled
+            if self.deduplicator.isSeen(url):
+                continue
+            
+            // Check robots.txt
+            if not self.robotsParser.canCrawl(url, "MyBot"):
+                continue
+            
+            // Fetch page
+            html = http.get(url)
+            
+            // Store content
+            s3.put(f"pages/{hash(url)}", html)
+            
+            // Extract links
+            links = extractLinks(html)
+            
+            // Add to frontier
+            for link in links:
+                self.frontier.add(link)
+            
+            // Mark as seen
+            self.deduplicator.markSeen(url)
+
+# Usage
+crawler = WebCrawler()
+crawler.crawl(["https://example.com", "https://google.com"])
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. ADD SEED URL
+POST /api/crawler/seeds
+{"url": "https://example.com"}
+Response (201): {"url_id": "url_123", "status": "queued"}
+
+2. GET CRAWL STATUS
+GET /api/crawler/status
+Response (200): {
+  "total_urls": 1000000,
+  "crawled": 500000,
+  "pending": 500000,
+  "pages_per_second": 1000
+}
+
+3. GET PAGE CONTENT
+GET /api/pages?url=https://example.com
+Response (200): {
+  "url": "https://example.com",
+  "content": "<html>...</html>",
+  "crawled_at": "2024-01-01T00:00:00Z"
+}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 404 Not Found, 429 Rate Limit Exceeded
+
+ROBOTS.TXT HANDLING:
+```python
+import robotparser
+
+def can_crawl(url):
+    rp = robotparser.RobotFileParser()
+    rp.set_url(f"{domain}/robots.txt")
+    rp.read()
+    return rp.can_fetch("MyBot", url)
+```
+
+URL DEDUPLICATION:
+```python
+def normalize_url(url):
+    # Remove trailing slash, convert to lowercase
+    url = url.lower().rstrip('/')
+    # Remove www
+    url = url.replace('://www.', '://')
+    return url
+
+def is_seen(url):
+    url = normalize_url(url)
+    url_hash = hash(url)
+    return bloom_filter.contains(url_hash)
+```
+
+INTERVIEW Q&A:
+Q: How do you avoid crawling same URL twice?
+A: Bloom filter for deduplication (space-efficient, allows false positives)
+
+Q: How do you respect robots.txt?
+A: Parse robots.txt, check if URL allowed before crawling
+
+Q: How do you handle rate limiting?
+A: Queue per domain, 1 request/second per domain
+
+Q: What API endpoints?
+A: POST /api/crawler/seeds, GET /api/crawler/status, GET /api/pages
+
+COST: ~$50K/month for 1000 pages/sec
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

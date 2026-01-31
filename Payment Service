@@ -1,0 +1,1637 @@
+================================================================================
+PAYMENT SYSTEM - HIGH LEVEL DESIGN
+================================================================================
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+
+0-2 min   | Requirements Clarification
+          | Ask: Scale? Region? Payment methods? Compliance needs?
+          |
+2-4 min   | Functional Requirements (Use 📌 Interview Version below)
+          | Say the 9 key points in 30-45 seconds
+          |
+4-6 min   | Non-Functional Requirements (Use 📌 Interview Version)
+          | Say the 7 key points in 20-30 seconds
+          |
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+          | Draw: Services, DBs, Queues, Flows
+          | Explain: Payment Service, Webhook Service, Refund Service, etc.
+          |
+25-35 min | Database Schema
+          | Show: payments, refunds, idempotency_keys tables
+          | Explain: Indexes, sharding strategy
+          |
+35-40 min | API Design
+          | Show: 5 key APIs (POST /payments, GET /payments/{id}, etc.)
+          |
+40-50 min | Data Flows
+          | Draw: Payment success flow, Retry flow, Refund flow
+          | Explain: Idempotency, distributed locks
+          |
+50-60 min | Deep Dives & Scale
+          | Answer: "How do you prevent double-debit?"
+          |         "How do you handle retries?"
+          |         "How do you scale to 10M payments/day?"
+          | Show: Capacity estimation, cost analysis
+
+💡 KEY STRATEGY:
+   - Use 📌 Interview Versions for quick verbal explanations (30-60 seconds each)
+   - Use 📚 Detailed Versions when interviewer asks follow-up questions
+   - Spend 60% of time on Architecture Diagram - draw and explain!
+   - Don't read the document - use it as reference for deep dives
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS - PAYMENT SYSTEM
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30-45 seconds)
+================================================================================
+
+1. PAYMENT PROCESSING
+   - Users initiate payment → select method (UPI/Card/Wallet) → redirect to gateway → receive webhook → update order
+
+2. RELIABILITY
+   - Retry failed payments (max 3 times, exponential backoff)
+   - Track failures in DLQ for manual review
+
+3. IDEMPOTENCY & CONSISTENCY
+   - Use idempotency keys to prevent double-debit
+   - Eventually consistent across services
+
+4. REFUNDS
+   - Support full/partial refunds
+   - Auto-refund if order fails after payment
+
+5. PAYMENT METHODS
+   - Support UPI, Cards, Wallets, NetBanking
+   - Integrate multiple gateways (Razorpay, Stripe)
+
+6. WEBHOOKS
+   - Receive payment status from gateways
+   - Validate signatures, process idempotently
+
+7. NOTIFICATIONS
+   - Real-time alerts on success/failure/refund
+
+8. SECURITY
+   - Tokenize card data, 3D Secure, rate limiting
+
+9. RECONCILIATION
+   - Daily reconciliation with gateway settlement reports
+
+
+================================================================================
+📚 DETAILED VERSION (For preparation & deep-dive questions)
+================================================================================
+
+1. PAYMENT PROCESSING
+   - Users can initiate payment for an order
+   - Users can select payment method (UPI/Card/Wallet/NetBanking)
+   - System redirects to payment gateway for processing
+   - System receives payment status via webhook from gateway
+   - System updates order status based on payment result
+   - System generates unique transaction ID for every payment
+   - Users receive payment confirmation with transaction ID
+
+2. RELIABILITY & RETRIES
+   - System retries failed payments automatically (max 3 attempts with exponential backoff: 1s, 2s, 4s)
+   - System only retries transient failures (timeout, network errors, gateway unavailable)
+   - System does NOT retry permanent failures (insufficient funds, invalid card, blocked account)
+   - System tracks payments that failed after all retry attempts
+   - System moves failed payments to Dead Letter Queue (DLQ) for manual review
+   - System sends alert to admin for payments in DLQ
+
+3. IDEMPOTENCY & CONSISTENCY
+   - System ensures exactly-once payment processing using unique idempotency keys
+   - System generates idempotency key per payment request (orderId + userId + timestamp hash)
+   - System rejects duplicate requests with same idempotency key within 24 hours
+   - Payment status should be eventually consistent across all services
+   - User's wallet balance should reflect payment within 5 seconds
+   - System handles concurrent payment requests without double-debit using distributed locks
+
+4. REFUNDS & SETTLEMENTS
+   - System supports full refund initiation by user or admin
+   - System supports partial refunds (e.g., refund ₹500 from ₹1000 payment)
+   - System auto-refunds if payment succeeded but order fulfillment failed
+   - System processes refunds within 5-7 business days
+   - System sends refund status notifications to users
+
+5. PAYMENT METHODS & GATEWAY INTEGRATION
+   - System supports UPI payments (via VPA/QR code)
+   - System supports credit/debit card payments (Visa, Mastercard, RuPay, Amex)
+   - System supports wallet payments (PhonePe, Paytm, Google Pay)
+   - System supports net banking
+   - System integrates with multiple payment gateways (Razorpay, Stripe, PayU)
+   - System supports gateway failover (if primary gateway fails, route to secondary)
+   - System allows routing rules (e.g., UPI → Razorpay, Cards → Stripe)
+
+6. WEBHOOKS & CALLBACKS
+   - System receives payment status webhooks from payment gateways
+   - System validates webhook authenticity using signature verification
+   - System processes webhooks idempotently (handles duplicate webhook deliveries)
+   - System retries webhook processing on failure (max 3 times)
+   - System logs all webhook events for audit trail
+
+7. NOTIFICATIONS & USER COMMUNICATION
+   - System sends real-time notification on payment success (email + SMS + push notification)
+   - System sends notification on payment failure with failure reason
+   - System sends notification on refund initiation and completion
+   - System displays payment status in user's transaction history
+   - System provides payment receipt with transaction details
+
+8. PAYMENT HISTORY & QUERIES
+   - Users can view payment history (last 6 months)
+   - Users can search payments by date range, amount, or status
+   - Users can download payment receipts as PDF
+   - Users can filter by payment method or gateway
+   - System provides transaction ID for tracking and support queries
+
+9. SECURITY & FRAUD PREVENTION
+   - System never stores raw card data (uses tokenization via payment gateway)
+   - System implements 3D Secure/OTP verification for card payments
+   - System validates webhook signatures to prevent spoofing
+   - System implements rate limiting (max 5 payment attempts per user per hour)
+   - System detects suspicious patterns (multiple failures, unusual amounts)
+   - System blocks payments from blacklisted cards/accounts
+
+10. PAYMENT VALIDATION
+    - System validates payment amount (min ₹1, max ₹1,00,000 per transaction)
+    - System validates card details format (card number, CVV, expiry date)
+    - System validates UPI VPA format
+    - System checks order exists and is in valid state before payment
+    - System prevents payment for already-paid orders
+
+11. TIMEOUT & EXPIRY HANDLING
+    - System auto-expires pending payments after 15 minutes of inactivity
+    - System allows users to cancel pending payments manually
+    - System handles payment gateway timeout scenarios gracefully
+    - System notifies users of payment expiry
+
+12. RECONCILIATION
+    - System reconciles payments with gateway settlement reports daily
+    - System flags discrepancies (payment success in gateway but failed in system, or vice versa)
+    - System generates reconciliation reports for finance team
+    - System supports manual reconciliation for edge cases
+    - System alerts on reconciliation mismatches
+
+13. SAVED PAYMENT METHODS (Optional - for returning users)
+    - Users can save payment methods for future use (tokenized cards, UPI VPA)
+    - Users can manage saved payment methods (add/remove)
+    - System uses saved methods for one-click checkout
+    - System re-validates saved cards before processing
+
+14. PAYMENT STATES & LIFECYCLE
+    - System supports payment states: INITIATED → PENDING → PROCESSING → SUCCESS/FAILED/CANCELLED/EXPIRED
+    - System maintains state transition history for audit
+    - System allows querying payment by state
+    - System provides state machine for payment lifecycle management
+
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS - PAYMENT SYSTEM
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 20-30 seconds)
+================================================================================
+
+1. AVAILABILITY: 99.99% uptime (four nines) - max 52 minutes downtime/year
+
+2. LATENCY: Payment initiation <500ms, Webhook processing <200ms, Queries <100ms
+
+3. THROUGHPUT: 10,000 TPS normal, 30,000 TPS peak
+
+4. CONSISTENCY: Eventually consistent (max 5 seconds lag), Strong consistency for payment state
+
+5. SECURITY: PCI-DSS Level 1, AES-256 encryption, TLS 1.3, Immutable audit logs
+
+6. DURABILITY: 99.999% data durability, 7 years retention
+
+7. SCALABILITY: Horizontal scaling, Auto-scale based on traffic
+
+
+================================================================================
+📚 DETAILED VERSION (For preparation & deep-dive questions)
+================================================================================
+
+1. AVAILABILITY
+   - System uptime: 99.99% (four nines) - max 52.56 minutes downtime per year
+   - Multi-region deployment (active-active) for disaster recovery
+   - No single point of failure (all services replicated)
+   - Graceful degradation: If payment gateway fails, failover to secondary gateway
+   - Health checks every 30 seconds with automatic failover
+   - RTO (Recovery Time Objective): <5 minutes
+   - RPO (Recovery Point Objective): <1 minute (max data loss)
+
+2. LATENCY
+   - Payment initiation API: <500ms at p99, <200ms at p50
+   - Webhook processing: <200ms at p99, <100ms at p50
+   - Payment status query: <100ms at p99, <50ms at p50
+   - Refund processing: <1 second at p99
+   - Database query latency: <50ms at p99
+   - Cache hit latency: <10ms
+   - Note: Payment gateway processing time (2-5 seconds) is external, not counted
+
+3. THROUGHPUT
+   - Support 10,000 transactions per second (TPS) at normal load
+   - Support 30,000 TPS at peak load (3x capacity for sales events)
+   - Webhook processing: 50,000 events per second
+   - Payment status queries: 100,000 requests per second
+   - Horizontal scaling to handle increased load
+
+4. CONSISTENCY
+   - Payment state transitions: Strong consistency (ACID guarantees)
+   - Payment status across services: Eventual consistency (max 5 seconds lag)
+   - User wallet balance: Eventually consistent within 5 seconds
+   - Idempotency key storage: Strong consistency (prevent duplicates)
+   - Reconciliation data: Eventually consistent (acceptable lag: <1 hour)
+
+5. SECURITY & COMPLIANCE
+   - PCI-DSS Level 1 compliance (highest level for payment card industry)
+   - Data encryption at rest: AES-256
+   - Data encryption in transit: TLS 1.3
+   - Never store raw card data (use tokenization via gateway)
+   - Webhook signature validation using HMAC-SHA256
+   - API authentication: OAuth 2.0 / JWT tokens
+   - API authorization: Role-based access control (RBAC)
+   - Rate limiting: 100 requests per minute per user, 5 payment attempts per hour
+   - DDoS protection using WAF (Web Application Firewall)
+   - Immutable audit logs for all payment transactions
+   - GDPR compliance for user data (right to deletion, data portability)
+   - Regular security audits and penetration testing
+
+6. DURABILITY & DATA RETENTION
+   - Payment data durability: 99.999% (five nines)
+   - Database replication: 3 replicas (1 primary + 2 standby)
+   - Automated backups: Every 6 hours
+   - Backup retention: 30 days for operational backups, 7 years for compliance
+   - Transaction data retention: 7 years (regulatory requirement)
+   - Audit logs retention: 10 years (immutable, append-only)
+   - Point-in-time recovery: Up to 30 days
+   - Cross-region backup for disaster recovery
+
+7. SCALABILITY
+   - Horizontal scaling for all microservices (Payment, Webhook, Notification, Reconciliation)
+   - Auto-scaling based on CPU (>70%) and request rate
+   - Database: Read replicas for scaling read queries (3-5 replicas)
+   - Database: Sharding by userId or orderId for write scaling
+   - Cache: Distributed Redis cluster (sharded by key)
+   - Message queue: Kafka with 100 partitions for parallel processing
+   - Load balancer: Distribute traffic across multiple instances
+   - CDN for static assets (if applicable)
+   - Support 100M daily active users
+   - Support 1B transactions per day
+
+8. RELIABILITY
+   - Payment success rate: >99.5% (excluding gateway failures)
+   - Webhook delivery success rate: >99.9%
+   - Retry success rate: >80% (for transient failures)
+   - Mean Time Between Failures (MTBF): >720 hours (30 days)
+   - Mean Time To Recovery (MTTR): <15 minutes
+   - Circuit breaker for external dependencies (payment gateways)
+   - Bulkhead pattern to isolate failures
+
+9. MONITORING & OBSERVABILITY
+   - Real-time monitoring of all services (CPU, memory, latency, error rate)
+   - Distributed tracing for end-to-end request tracking (Jaeger/Zipkin)
+   - Centralized logging (ELK stack or CloudWatch)
+   - Metrics collection (Prometheus + Grafana)
+   - Alerting on SLA violations (PagerDuty/Opsgenie)
+   - Dashboard for payment metrics (success rate, failure rate, TPS, latency)
+   - Anomaly detection for fraud patterns
+   - Log retention: 90 days for operational logs, 7 years for audit logs
+
+10. MAINTAINABILITY
+    - Microservices architecture for independent deployment
+    - CI/CD pipeline for automated testing and deployment
+    - Zero-downtime deployments (blue-green or canary)
+    - Code coverage: >80% for unit tests, >70% for integration tests
+    - API versioning for backward compatibility
+    - Feature flags for gradual rollout
+    - Comprehensive API documentation (Swagger/OpenAPI)
+    - Runbooks for common operational tasks
+
+11. DISASTER RECOVERY
+    - Multi-region active-active deployment
+    - Automatic failover to secondary region in <5 minutes
+    - Regular disaster recovery drills (quarterly)
+    - Backup restoration tested monthly
+    - Data replication across regions (async replication, <1 minute lag)
+    - Chaos engineering to test resilience (simulate failures)
+
+
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS - PAYMENT SYSTEM
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 20-30 seconds)
+================================================================================
+
+1. AVAILABILITY
+   - 99.99% uptime (four nines) - max 52 minutes downtime per year
+   - Multi-region deployment with active-active setup
+
+2. LATENCY
+   - Payment initiation: <500ms (p99)
+   - Webhook processing: <200ms (p99)
+   - Payment status query: <100ms (p99)
+
+3. THROUGHPUT
+   - Support 10,000 transactions per second (TPS)
+   - Handle peak load during sales (3x normal traffic)
+
+4. CONSISTENCY
+   - Eventually consistent across services (max 5 seconds lag)
+   - Strong consistency for payment state transitions
+
+5. SECURITY & COMPLIANCE
+   - PCI-DSS Level 1 compliant
+   - Data encrypted at rest (AES-256) and in transit (TLS 1.3)
+   - Immutable audit logs for all transactions
+
+6. DURABILITY
+   - 99.999% data durability (five nines)
+   - Zero data loss for payment transactions
+   - Retain transaction data for 7 years (compliance)
+
+7. SCALABILITY
+   - Horizontal scaling for all services
+   - Auto-scale based on traffic (scale up during peak, down during off-peak)
+
+
+================================================================================
+📚 DETAILED VERSION (For preparation & deep-dive questions)
+================================================================================
+
+1. AVAILABILITY
+   - System uptime: 99.99% (four nines) - max 52.56 minutes downtime per year
+   - Multi-region deployment (active-active) for disaster recovery
+   - No single point of failure (all services replicated)
+   - Graceful degradation: If payment gateway fails, failover to secondary gateway
+   - Health checks every 30 seconds with automatic failover
+   - RTO (Recovery Time Objective): <5 minutes
+   - RPO (Recovery Point Objective): <1 minute (max data loss)
+
+2. LATENCY
+   - Payment initiation API: <500ms at p99, <200ms at p50
+   - Webhook processing: <200ms at p99, <100ms at p50
+   - Payment status query: <100ms at p99, <50ms at p50
+   - Refund processing: <1 second at p99
+   - Database query latency: <50ms at p99
+   - Cache hit latency: <10ms
+   - Note: Payment gateway processing time (2-5 seconds) is external, not counted
+
+3. THROUGHPUT
+   - Support 10,000 transactions per second (TPS) at normal load
+   - Support 30,000 TPS at peak load (3x capacity for sales events)
+   - Webhook processing: 50,000 events per second
+   - Payment status queries: 100,000 requests per second
+   - Horizontal scaling to handle increased load
+
+4. CONSISTENCY
+   - Payment state transitions: Strong consistency (ACID guarantees)
+   - Payment status across services: Eventual consistency (max 5 seconds lag)
+   - User wallet balance: Eventually consistent within 5 seconds
+   - Idempotency key storage: Strong consistency (prevent duplicates)
+   - Reconciliation data: Eventually consistent (acceptable lag: <1 hour)
+
+5. SECURITY & COMPLIANCE
+   - PCI-DSS Level 1 compliance (highest level for payment card industry)
+   - Data encryption at rest: AES-256
+   - Data encryption in transit: TLS 1.3
+   - Never store raw card data (use tokenization via gateway)
+   - Webhook signature validation using HMAC-SHA256
+   - API authentication: OAuth 2.0 / JWT tokens
+   - API authorization: Role-based access control (RBAC)
+   - Rate limiting: 100 requests per minute per user, 5 payment attempts per hour
+   - DDoS protection using WAF (Web Application Firewall)
+   - Immutable audit logs for all payment transactions
+   - GDPR compliance for user data (right to deletion, data portability)
+   - Regular security audits and penetration testing
+
+6. DURABILITY & DATA RETENTION
+   - Payment data durability: 99.999% (five nines)
+   - Database replication: 3 replicas (1 primary + 2 standby)
+   - Automated backups: Every 6 hours
+   - Backup retention: 30 days for operational backups, 7 years for compliance
+   - Transaction data retention: 7 years (regulatory requirement)
+   - Audit logs retention: 10 years (immutable, append-only)
+   - Point-in-time recovery: Up to 30 days
+   - Cross-region backup for disaster recovery
+
+7. SCALABILITY
+   - Horizontal scaling for all microservices (Payment, Webhook, Notification, Reconciliation)
+   - Auto-scaling based on CPU (>70%) and request rate
+   - Database: Read replicas for scaling read queries (3-5 replicas)
+   - Database: Sharding by userId or orderId for write scaling
+   - Cache: Distributed Redis cluster (sharded by key)
+   - Message queue: Kafka with 100 partitions for parallel processing
+   - Load balancer: Distribute traffic across multiple instances
+   - CDN for static assets (if applicable)
+   - Support 100M daily active users
+   - Support 1B transactions per day
+
+8. RELIABILITY
+   - Payment success rate: >99.5% (excluding gateway failures)
+   - Webhook delivery success rate: >99.9%
+   - Retry success rate: >80% (for transient failures)
+   - Mean Time Between Failures (MTBF): >720 hours (30 days)
+   - Mean Time To Recovery (MTTR): <15 minutes
+   - Circuit breaker for external dependencies (payment gateways)
+   - Bulkhead pattern to isolate failures
+
+9. MONITORING & OBSERVABILITY
+   - Real-time monitoring of all services (CPU, memory, latency, error rate)
+   - Distributed tracing for end-to-end request tracking (Jaeger/Zipkin)
+   - Centralized logging (ELK stack or CloudWatch)
+   - Metrics collection (Prometheus + Grafana)
+   - Alerting on SLA violations (PagerDuty/Opsgenie)
+   - Dashboard for payment metrics (success rate, failure rate, TPS, latency)
+   - Anomaly detection for fraud patterns
+   - Log retention: 90 days for operational logs, 7 years for audit logs
+
+10. MAINTAINABILITY
+    - Microservices architecture for independent deployment
+    - CI/CD pipeline for automated testing and deployment
+    - Zero-downtime deployments (blue-green or canary)
+    - Code coverage: >80% for unit tests, >70% for integration tests
+    - API versioning for backward compatibility
+    - Feature flags for gradual rollout
+    - Comprehensive API documentation (Swagger/OpenAPI)
+    - Runbooks for common operational tasks
+
+11. DISASTER RECOVERY
+    - Multi-region active-active deployment
+    - Automatic failover to secondary region in <5 minutes
+    - Regular disaster recovery drills (quarterly)
+    - Backup restoration tested monthly
+    - Data replication across regions (async replication, <1 minute lag)
+    - Chaos engineering to test resilience (simulate failures)
+
+
+
+================================================================================
+SERVICE ARCHITECTURE - PAYMENT SYSTEM
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30-40 seconds)
+================================================================================
+
+CORE SERVICES (5 microservices):
+
+1. PAYMENT SERVICE
+   - Handles payment initiation, validation, state management
+   - Connects to: Payment DB, Redis cache, Kafka
+
+2. WEBHOOK SERVICE
+   - Receives webhooks from payment gateways
+   - Validates signatures, processes idempotently
+   - Connects to: Payment DB, Kafka
+
+3. REFUND SERVICE
+   - Handles refund requests (full/partial)
+   - Connects to: Payment DB, Payment Gateway APIs
+
+4. RECONCILIATION SERVICE
+   - Daily reconciliation with gateway settlement reports
+   - Flags discrepancies
+   - Connects to: Payment DB, Gateway APIs
+
+5. NOTIFICATION SERVICE
+   - Sends email/SMS/push notifications
+   - Consumes events from Kafka
+   - Connects to: SNS/SES, FCM
+
+STORAGE:
+- Payment DB (PostgreSQL) - payments, transactions, idempotency_keys
+- Redis - caching, distributed locks
+- Kafka - event streaming, async processing
+- S3 - reconciliation reports, audit logs
+
+
+================================================================================
+📚 DETAILED VERSION (For preparation & deep-dive questions)
+================================================================================
+
+1. API GATEWAY
+   - Entry point for all client requests
+   - Authentication (OAuth 2.0 / JWT validation)
+   - Rate limiting (100 req/min per user)
+   - Request routing to appropriate services
+   - Load balancing across service instances
+   - Technology: Kong / AWS API Gateway / Nginx
+
+2. PAYMENT SERVICE
+   Purpose: Core payment processing and orchestration
+
+   Responsibilities:
+   - Accept payment initiation requests from users
+   - Validate payment amount, order status, user eligibility
+   - Generate unique transaction ID and idempotency key
+   - Store payment record in Payment DB (status: INITIATED)
+   - Redirect user to payment gateway (Razorpay/Stripe)
+   - Handle payment gateway callbacks
+   - Update payment status based on gateway response
+   - Publish payment events to Kafka (payment.initiated, payment.success, payment.failed)
+   - Implement retry logic for failed payments (max 3 times, exponential backoff)
+   - Use distributed locks (Redis) to prevent double-debit
+
+   Technology: Java/Python/Node.js microservice
+
+   Database:
+   - Payment DB (PostgreSQL) - ACID compliance for payment transactions
+
+   Cache:
+   - Redis - idempotency keys (TTL: 24 hours), distributed locks, payment status cache
+
+   APIs:
+   - POST /api/v1/payments - Initiate payment
+   - GET /api/v1/payments/{paymentId} - Get payment status
+   - GET /api/v1/payments/user/{userId} - Get user's payment history
+   - PUT /api/v1/payments/{paymentId}/cancel - Cancel pending payment
+   - POST /api/v1/payments/{paymentId}/retry - Retry failed payment
+
+3. WEBHOOK SERVICE
+   Purpose: Receive and process payment status webhooks from gateways
+
+   Responsibilities:
+   - Expose webhook endpoints for each payment gateway
+   - Validate webhook signature (HMAC-SHA256) to prevent spoofing
+   - Parse webhook payload and extract payment status
+   - Check idempotency (handle duplicate webhook deliveries)
+   - Update payment status in Payment DB
+   - Publish webhook events to Kafka (webhook.received, webhook.processed)
+   - Retry webhook processing on failure (max 3 times)
+   - Log all webhooks to audit trail
+
+   Technology: Java/Python/Node.js microservice
+
+   Database:
+   - Payment DB (PostgreSQL) - update payment status
+   - Audit Log DB (PostgreSQL/DynamoDB) - immutable webhook logs
+
+   APIs:
+   - POST /webhooks/razorpay - Razorpay webhook endpoint
+   - POST /webhooks/stripe - Stripe webhook endpoint
+   - POST /webhooks/payu - PayU webhook endpoint
+
+   Security:
+   - Signature validation using gateway-specific secret keys
+   - IP whitelisting (only accept webhooks from gateway IPs)
+   - Rate limiting per gateway
+
+4. REFUND SERVICE
+   Purpose: Handle refund requests and processing
+
+   Responsibilities:
+   - Accept refund requests from users or admins
+   - Validate refund eligibility (payment must be successful, within refund window)
+   - Support full and partial refunds
+   - Call payment gateway refund API
+   - Store refund record in Payment DB
+   - Update payment status to REFUNDED (full) or PARTIALLY_REFUNDED
+   - Publish refund events to Kafka (refund.initiated, refund.success, refund.failed)
+   - Handle auto-refunds (if order fails after payment)
+   - Track refund status and notify users
+
+   Technology: Java/Python/Node.js microservice
+
+   Database:
+   - Payment DB (PostgreSQL) - refunds table
+
+   APIs:
+   - POST /api/v1/refunds - Initiate refund
+   - GET /api/v1/refunds/{refundId} - Get refund status
+   - GET /api/v1/refunds/payment/{paymentId} - Get refunds for a payment
+
+5. RECONCILIATION SERVICE
+   Purpose: Daily reconciliation with payment gateway settlement reports
+
+   Responsibilities:
+   - Fetch settlement reports from payment gateways (daily at 2 AM)
+   - Compare gateway data with internal Payment DB
+   - Flag discrepancies (payment success in gateway but failed in system, or vice versa)
+   - Generate reconciliation reports for finance team
+   - Send alerts for mismatches
+   - Support manual reconciliation via admin dashboard
+   - Store reconciliation results in S3
+
+   Technology: Java/Python microservice (scheduled job)
+
+   Database:
+   - Payment DB (PostgreSQL) - read payment data
+   - S3 - store reconciliation reports
+
+   Schedule:
+   - Runs daily at 2 AM (cron job)
+   - On-demand reconciliation via API
+
+6. NOTIFICATION SERVICE
+   Purpose: Send notifications to users
+
+   Responsibilities:
+   - Consume events from Kafka (payment.success, payment.failed, refund.success)
+   - Send email notifications (via SES/SendGrid)
+   - Send SMS notifications (via SNS/Twilio)
+   - Send push notifications (via FCM/APNS)
+   - Track notification delivery status
+   - Retry failed notifications (max 3 times)
+   - Support notification templates
+
+   Technology: Java/Python/Node.js microservice
+
+   External Services:
+   - AWS SES / SendGrid - email
+   - AWS SNS / Twilio - SMS
+   - Firebase FCM / Apple APNS - push notifications
+
+   Message Queue:
+   - Kafka - consume payment events
+
+7. ADMIN SERVICE (Optional)
+   Purpose: Admin dashboard for operations team
+
+   Responsibilities:
+   - View all payments, refunds, reconciliation reports
+   - Manually retry failed payments
+   - Manually process refunds
+   - View DLQ (Dead Letter Queue) for failed payments
+   - Generate reports (daily/weekly/monthly)
+   - Manage blacklisted cards/accounts
+
+   Technology: Java/Python microservice + React/Angular frontend
+
+   Database:
+   - Payment DB (PostgreSQL) - read-only access
+
+
+STORAGE LAYER:
+
+1. PAYMENT DB (PostgreSQL - Primary Database)
+   Why PostgreSQL?
+   - ACID compliance for payment transactions (critical for financial data)
+   - Strong consistency for payment state transitions
+   - Support for complex queries (joins, aggregations)
+   - Mature, battle-tested for financial systems
+
+   Replication:
+   - 1 primary (write) + 2 standby replicas (read)
+   - Synchronous replication for zero data loss
+   - Automatic failover in <30 seconds
+
+   Sharding (for scale):
+   - Shard by userId or orderId (hash-based sharding)
+   - 10 shards initially, can scale to 100+
+
+2. REDIS (Cache + Distributed Locks)
+   Use Cases:
+   - Idempotency keys (TTL: 24 hours)
+   - Distributed locks for concurrent payment requests
+   - Payment status cache (reduce DB load)
+   - Rate limiting counters
+
+   Configuration:
+   - Redis Cluster (3 master + 3 replica nodes)
+   - Persistence: RDB snapshots + AOF logs
+   - Eviction policy: LRU (Least Recently Used)
+
+3. KAFKA (Event Streaming)
+   Topics:
+   - payment.initiated
+   - payment.success
+   - payment.failed
+   - webhook.received
+   - refund.initiated
+   - refund.success
+
+   Configuration:
+   - 100 partitions per topic (for parallel processing)
+   - Replication factor: 3 (for durability)
+   - Retention: 7 days
+
+   Consumer Groups:
+   - notification-service-group
+   - analytics-service-group
+   - audit-service-group
+
+4. S3 (Object Storage)
+   Use Cases:
+   - Reconciliation reports (CSV/Excel files)
+   - Audit logs (long-term retention)
+   - Payment receipts (PDF files)
+
+   Configuration:
+   - Versioning enabled
+   - Lifecycle policy: Move to Glacier after 1 year
+   - Encryption: SSE-S3 (AES-256)
+
+5. AUDIT LOG DB (PostgreSQL / DynamoDB)
+   Purpose: Immutable audit trail for compliance
+
+   Data:
+   - All payment state transitions
+   - All webhook events
+   - All refund requests
+   - All admin actions
+
+   Retention: 10 years (compliance requirement)
+
+   Configuration:
+   - Append-only (no updates/deletes)
+   - Write-heavy workload (DynamoDB preferred for scale)
+
+
+EXTERNAL INTEGRATIONS:
+
+1. PAYMENT GATEWAYS
+   - Razorpay (primary for UPI/Cards in India)
+   - Stripe (for international payments)
+   - PayU (backup gateway)
+
+   Integration:
+   - REST APIs for payment initiation, refunds, status queries
+   - Webhooks for payment status updates
+   - SDK for client-side integration
+
+2. NOTIFICATION PROVIDERS
+   - AWS SES / SendGrid - email
+   - AWS SNS / Twilio - SMS
+   - Firebase FCM - push notifications
+
+3. MONITORING & OBSERVABILITY
+   - Prometheus + Grafana - metrics and dashboards
+   - ELK Stack (Elasticsearch, Logstash, Kibana) - centralized logging
+   - Jaeger / Zipkin - distributed tracing
+   - PagerDuty - alerting and on-call management
+
+
+
+================================================================================
+DATABASE SCHEMA - PAYMENT SYSTEM
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 20-30 seconds)
+================================================================================
+
+3 CORE TABLES:
+
+1. payments
+   - payment_id (PK), order_id, user_id, amount, currency, status
+   - payment_method, gateway, transaction_id
+   - created_at, updated_at
+
+2. refunds
+   - refund_id (PK), payment_id (FK), amount, status
+   - reason, created_at, updated_at
+
+3. idempotency_keys
+   - key (PK), payment_id, created_at
+   - TTL: 24 hours
+
+INDEXES:
+- payments: (user_id, created_at), (status, created_at), (order_id)
+- refunds: (payment_id), (status, created_at)
+
+
+================================================================================
+📚 DETAILED VERSION (For preparation & deep-dive questions)
+================================================================================
+
+1. PAYMENTS TABLE (PostgreSQL)
+
+   Schema:
+   - payment_id (UUID, PRIMARY KEY)
+   - order_id (VARCHAR, NOT NULL, UNIQUE) - reference to order in Order Service
+   - user_id (VARCHAR, NOT NULL) - reference to user
+   - amount (DECIMAL(10,2), NOT NULL) - payment amount (e.g., 1999.99)
+   - currency (VARCHAR(3), DEFAULT 'INR') - ISO currency code
+   - status (ENUM, NOT NULL) - INITIATED, PENDING, PROCESSING, SUCCESS, FAILED, CANCELLED, EXPIRED, REFUNDED, PARTIALLY_REFUNDED
+   - payment_method (ENUM) - UPI, CARD, WALLET, NETBANKING
+   - gateway (VARCHAR) - razorpay, stripe, payu
+   - gateway_payment_id (VARCHAR) - payment ID from gateway
+   - gateway_order_id (VARCHAR) - order ID from gateway
+   - transaction_id (VARCHAR, UNIQUE) - our internal transaction ID
+   - idempotency_key (VARCHAR, UNIQUE) - for duplicate prevention
+   - failure_reason (TEXT) - reason for failure (if status = FAILED)
+   - retry_count (INT, DEFAULT 0) - number of retry attempts
+   - metadata (JSONB) - additional data (card last 4 digits, UPI VPA, etc.)
+   - created_at (TIMESTAMP, DEFAULT NOW())
+   - updated_at (TIMESTAMP, DEFAULT NOW())
+   - expires_at (TIMESTAMP) - payment expiry time (15 minutes from creation)
+
+   Indexes:
+   - PRIMARY KEY (payment_id)
+   - UNIQUE INDEX (order_id)
+   - UNIQUE INDEX (transaction_id)
+   - UNIQUE INDEX (idempotency_key)
+   - INDEX (user_id, created_at DESC) - for user payment history
+   - INDEX (status, created_at DESC) - for filtering by status
+   - INDEX (gateway, status) - for gateway-specific queries
+   - INDEX (created_at) - for time-based queries
+
+   Partitioning:
+   - Partition by created_at (monthly partitions)
+   - Archive old partitions to cold storage after 1 year
+
+   Constraints:
+   - CHECK (amount > 0)
+   - CHECK (status IN ('INITIATED', 'PENDING', 'PROCESSING', 'SUCCESS', 'FAILED', 'CANCELLED', 'EXPIRED', 'REFUNDED', 'PARTIALLY_REFUNDED'))
+
+
+2. REFUNDS TABLE (PostgreSQL)
+
+   Schema:
+   - refund_id (UUID, PRIMARY KEY)
+   - payment_id (UUID, FOREIGN KEY → payments.payment_id, NOT NULL)
+   - amount (DECIMAL(10,2), NOT NULL) - refund amount
+   - status (ENUM, NOT NULL) - INITIATED, PROCESSING, SUCCESS, FAILED
+   - refund_type (ENUM) - FULL, PARTIAL
+   - reason (TEXT) - reason for refund
+   - gateway_refund_id (VARCHAR) - refund ID from gateway
+   - initiated_by (VARCHAR) - user_id or admin_id
+   - failure_reason (TEXT) - reason for failure (if status = FAILED)
+   - metadata (JSONB) - additional data
+   - created_at (TIMESTAMP, DEFAULT NOW())
+   - updated_at (TIMESTAMP, DEFAULT NOW())
+   - processed_at (TIMESTAMP) - when refund was processed
+
+   Indexes:
+   - PRIMARY KEY (refund_id)
+   - INDEX (payment_id) - for finding refunds by payment
+   - INDEX (status, created_at DESC) - for filtering by status
+   - INDEX (created_at) - for time-based queries
+
+   Constraints:
+   - CHECK (amount > 0)
+   - CHECK (status IN ('INITIATED', 'PROCESSING', 'SUCCESS', 'FAILED'))
+   - CHECK (refund_type IN ('FULL', 'PARTIAL'))
+
+
+3. IDEMPOTENCY_KEYS TABLE (PostgreSQL or Redis)
+
+   Schema (if PostgreSQL):
+   - key (VARCHAR(255), PRIMARY KEY) - idempotency key
+   - payment_id (UUID, FOREIGN KEY → payments.payment_id)
+   - created_at (TIMESTAMP, DEFAULT NOW())
+
+   Indexes:
+   - PRIMARY KEY (key)
+   - INDEX (created_at) - for cleanup of old keys
+
+   TTL:
+   - Delete keys older than 24 hours (scheduled job)
+
+   Alternative (Redis):
+   - Key: idempotency:{key}
+   - Value: payment_id
+   - TTL: 24 hours (automatic expiry)
+
+
+4. PAYMENT_EVENTS TABLE (Audit Log - PostgreSQL/DynamoDB)
+
+   Schema:
+   - event_id (UUID, PRIMARY KEY)
+   - payment_id (UUID, NOT NULL)
+   - event_type (VARCHAR) - PAYMENT_INITIATED, PAYMENT_SUCCESS, PAYMENT_FAILED, WEBHOOK_RECEIVED, REFUND_INITIATED, etc.
+   - old_status (VARCHAR) - previous payment status
+   - new_status (VARCHAR) - new payment status
+   - metadata (JSONB) - event-specific data
+   - created_at (TIMESTAMP, DEFAULT NOW())
+   - created_by (VARCHAR) - service name or user_id
+
+   Indexes:
+   - PRIMARY KEY (event_id)
+   - INDEX (payment_id, created_at DESC) - for payment event history
+   - INDEX (event_type, created_at DESC) - for filtering by event type
+
+   Retention: 10 years (compliance)
+   Append-only: No updates or deletes allowed
+
+
+5. RECONCILIATION_REPORTS TABLE (PostgreSQL)
+
+   Schema:
+   - report_id (UUID, PRIMARY KEY)
+   - gateway (VARCHAR) - razorpay, stripe, payu
+   - report_date (DATE) - date of reconciliation
+   - total_payments (INT) - total payments in gateway report
+   - matched_payments (INT) - payments that match our DB
+   - unmatched_payments (INT) - discrepancies
+   - discrepancies (JSONB) - array of mismatched payment IDs
+   - report_file_url (VARCHAR) - S3 URL of gateway report
+   - status (ENUM) - PENDING, COMPLETED, FAILED
+   - created_at (TIMESTAMP, DEFAULT NOW())
+   - completed_at (TIMESTAMP)
+
+   Indexes:
+   - PRIMARY KEY (report_id)
+   - UNIQUE INDEX (gateway, report_date)
+   - INDEX (status, created_at DESC)
+
+
+SHARDING STRATEGY (for scale):
+
+Shard Key: user_id (hash-based sharding)
+
+Why user_id?
+- Most queries are user-specific (payment history, user's payments)
+- Evenly distributes data across shards
+- Avoids hot shards
+
+Shard Count: 10 shards initially, scale to 100+
+
+Shard Mapping:
+- shard_id = hash(user_id) % shard_count
+- Example: user_123 → hash(user_123) % 10 = shard_3
+
+Cross-Shard Queries:
+- For admin queries (all payments), use scatter-gather pattern
+- For reconciliation, query all shards in parallel
+
+
+CACHING STRATEGY (Redis):
+
+1. Payment Status Cache
+   - Key: payment:{payment_id}
+   - Value: JSON of payment object
+   - TTL: 5 minutes
+   - Invalidate on payment status update
+
+2. User Payment History Cache
+   - Key: user_payments:{user_id}
+   - Value: List of payment IDs (last 10 payments)
+   - TTL: 10 minutes
+   - Invalidate on new payment
+
+3. Idempotency Keys
+   - Key: idempotency:{key}
+   - Value: payment_id
+   - TTL: 24 hours
+
+4. Rate Limiting
+   - Key: rate_limit:{user_id}
+   - Value: request count
+   - TTL: 1 hour
+
+
+
+================================================================================
+API DESIGN - PAYMENT SYSTEM
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 15-20 seconds)
+================================================================================
+
+KEY APIS:
+
+1. POST /api/v1/payments - Initiate payment
+2. GET /api/v1/payments/{paymentId} - Get payment status
+3. POST /api/v1/refunds - Initiate refund
+4. POST /webhooks/{gateway} - Receive webhook from gateway
+5. GET /api/v1/payments/user/{userId} - Get payment history
+
+
+================================================================================
+📚 DETAILED VERSION (For preparation & deep-dive questions)
+================================================================================
+
+1. INITIATE PAYMENT
+
+   Endpoint: POST /api/v1/payments
+
+   Request Headers:
+   - Authorization: Bearer <JWT_TOKEN>
+   - Content-Type: application/json
+   - Idempotency-Key: <unique_key> (optional, auto-generated if not provided)
+
+   Request Body:
+   {
+     "order_id": "order_12345",
+     "amount": 1999.99,
+     "currency": "INR",
+     "payment_method": "UPI",  // UPI, CARD, WALLET, NETBANKING
+     "gateway": "razorpay",     // razorpay, stripe, payu (optional, auto-selected)
+     "callback_url": "https://myapp.com/payment/callback",
+     "metadata": {
+       "customer_name": "John Doe",
+       "customer_email": "john@example.com",
+       "customer_phone": "+919876543210"
+     }
+   }
+
+   Response (200 OK):
+   {
+     "payment_id": "pay_abc123",
+     "transaction_id": "txn_xyz789",
+     "status": "INITIATED",
+     "gateway_redirect_url": "https://razorpay.com/checkout?order_id=...",
+     "expires_at": "2024-01-30T10:30:00Z"
+   }
+
+   Error Responses:
+   - 400 Bad Request: Invalid amount, order already paid, etc.
+   - 409 Conflict: Duplicate idempotency key
+   - 429 Too Many Requests: Rate limit exceeded
+   - 500 Internal Server Error
+
+
+2. GET PAYMENT STATUS
+
+   Endpoint: GET /api/v1/payments/{paymentId}
+
+   Request Headers:
+   - Authorization: Bearer <JWT_TOKEN>
+
+   Response (200 OK):
+   {
+     "payment_id": "pay_abc123",
+     "order_id": "order_12345",
+     "user_id": "user_456",
+     "amount": 1999.99,
+     "currency": "INR",
+     "status": "SUCCESS",
+     "payment_method": "UPI",
+     "gateway": "razorpay",
+     "transaction_id": "txn_xyz789",
+     "gateway_payment_id": "razorpay_pay_123",
+     "created_at": "2024-01-30T10:15:00Z",
+     "updated_at": "2024-01-30T10:16:30Z",
+     "metadata": {
+       "upi_vpa": "john@paytm"
+     }
+   }
+
+   Error Responses:
+   - 404 Not Found: Payment not found
+   - 403 Forbidden: User not authorized to view this payment
+
+
+3. GET USER PAYMENT HISTORY
+
+   Endpoint: GET /api/v1/payments/user/{userId}
+
+   Query Parameters:
+   - page: 1 (default)
+   - limit: 20 (default, max 100)
+   - status: SUCCESS,FAILED (optional, comma-separated)
+   - from_date: 2024-01-01 (optional)
+   - to_date: 2024-01-31 (optional)
+
+   Request Headers:
+   - Authorization: Bearer <JWT_TOKEN>
+
+   Response (200 OK):
+   {
+     "payments": [
+       {
+         "payment_id": "pay_abc123",
+         "order_id": "order_12345",
+         "amount": 1999.99,
+         "status": "SUCCESS",
+         "payment_method": "UPI",
+         "created_at": "2024-01-30T10:15:00Z"
+       },
+       ...
+     ],
+     "pagination": {
+       "page": 1,
+       "limit": 20,
+       "total": 150,
+       "total_pages": 8
+     }
+   }
+
+
+4. CANCEL PAYMENT
+
+   Endpoint: PUT /api/v1/payments/{paymentId}/cancel
+
+   Request Headers:
+   - Authorization: Bearer <JWT_TOKEN>
+
+   Response (200 OK):
+   {
+     "payment_id": "pay_abc123",
+     "status": "CANCELLED",
+     "cancelled_at": "2024-01-30T10:20:00Z"
+   }
+
+   Error Responses:
+   - 400 Bad Request: Payment cannot be cancelled (already completed)
+   - 404 Not Found: Payment not found
+
+
+5. RETRY FAILED PAYMENT
+
+   Endpoint: POST /api/v1/payments/{paymentId}/retry
+
+   Request Headers:
+   - Authorization: Bearer <JWT_TOKEN>
+
+   Response (200 OK):
+   {
+     "payment_id": "pay_abc123",
+     "status": "PENDING",
+     "retry_count": 2,
+     "gateway_redirect_url": "https://razorpay.com/checkout?order_id=..."
+   }
+
+   Error Responses:
+   - 400 Bad Request: Max retries exceeded, payment not in failed state
+
+
+6. INITIATE REFUND
+
+   Endpoint: POST /api/v1/refunds
+
+   Request Headers:
+   - Authorization: Bearer <JWT_TOKEN>
+   - Content-Type: application/json
+
+   Request Body:
+   {
+     "payment_id": "pay_abc123",
+     "amount": 1999.99,  // full refund, or partial amount
+     "reason": "Product not delivered"
+   }
+
+   Response (200 OK):
+   {
+     "refund_id": "ref_xyz789",
+     "payment_id": "pay_abc123",
+     "amount": 1999.99,
+     "status": "INITIATED",
+     "refund_type": "FULL",
+     "created_at": "2024-01-30T11:00:00Z"
+   }
+
+   Error Responses:
+   - 400 Bad Request: Payment not successful, refund amount exceeds payment amount
+   - 404 Not Found: Payment not found
+
+
+7. GET REFUND STATUS
+
+   Endpoint: GET /api/v1/refunds/{refundId}
+
+   Request Headers:
+   - Authorization: Bearer <JWT_TOKEN>
+
+   Response (200 OK):
+   {
+     "refund_id": "ref_xyz789",
+     "payment_id": "pay_abc123",
+     "amount": 1999.99,
+     "status": "SUCCESS",
+     "refund_type": "FULL",
+     "reason": "Product not delivered",
+     "created_at": "2024-01-30T11:00:00Z",
+     "processed_at": "2024-01-30T11:05:00Z"
+   }
+
+
+8. WEBHOOK ENDPOINT (Gateway → Our System)
+
+   Endpoint: POST /webhooks/razorpay
+
+   Request Headers:
+   - X-Razorpay-Signature: <HMAC_SHA256_signature>
+   - Content-Type: application/json
+
+   Request Body (from Razorpay):
+   {
+     "event": "payment.success",
+     "payload": {
+       "payment": {
+         "id": "razorpay_pay_123",
+         "order_id": "razorpay_order_456",
+         "amount": 199999,  // in paise (₹1999.99)
+         "status": "captured",
+         "method": "upi",
+         "vpa": "john@paytm"
+       }
+     }
+   }
+
+   Response (200 OK):
+   {
+     "status": "received"
+   }
+
+   Processing:
+   1. Validate signature using gateway secret key
+   2. Check idempotency (webhook may be sent multiple times)
+   3. Update payment status in DB
+   4. Publish event to Kafka
+   5. Return 200 OK immediately (async processing)
+
+
+9. ADMIN APIs (Optional)
+
+   GET /admin/payments - List all payments (with filters)
+   GET /admin/payments/dlq - View Dead Letter Queue
+   POST /admin/payments/{paymentId}/manual-retry - Manual retry
+   GET /admin/reconciliation/reports - View reconciliation reports
+   POST /admin/reconciliation/run - Trigger manual reconciliation
+
+
+
+================================================================================
+DATA FLOWS - PAYMENT SYSTEM
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30-40 seconds while drawing)
+================================================================================
+
+FLOW 1: PAYMENT SUCCESS
+User → Payment Service → Gateway → Webhook Service → Update DB → Notify User
+
+FLOW 2: PAYMENT FAILURE WITH RETRY
+User → Payment Service → Gateway (fails) → Retry Service → Gateway → Success/DLQ
+
+FLOW 3: REFUND
+User/Admin → Refund Service → Gateway API → Update DB → Notify User
+
+
+================================================================================
+📚 DETAILED VERSION (For preparation & deep-dive questions)
+================================================================================
+
+FLOW 1: SUCCESSFUL PAYMENT
+---------------------------
+
+1. User clicks "Pay Now" on frontend
+   - Frontend calls: POST /api/v1/payments
+   - Request includes: order_id, amount, payment_method
+
+2. API Gateway
+   - Validates JWT token
+   - Checks rate limit (max 5 payments per hour per user)
+   - Routes to Payment Service
+
+3. Payment Service
+   - Validates request (amount > 0, order exists, order not already paid)
+   - Checks idempotency key in Redis
+     * If exists: Return existing payment (prevent duplicate)
+     * If not exists: Continue
+   - Generates payment_id, transaction_id
+   - Stores payment in Payment DB (status: INITIATED)
+   - Stores idempotency key in Redis (TTL: 24 hours)
+   - Publishes event to Kafka: payment.initiated
+   - Calls payment gateway API (Razorpay) to create order
+   - Returns gateway redirect URL to user
+
+4. User redirected to Payment Gateway (Razorpay)
+   - User enters UPI VPA / card details
+   - User completes payment on gateway
+
+5. Payment Gateway processes payment
+   - Deducts money from user's account
+   - Sends webhook to our Webhook Service: POST /webhooks/razorpay
+
+6. Webhook Service
+   - Receives webhook
+   - Validates signature (HMAC-SHA256) using gateway secret
+   - Checks idempotency (webhook_id in Redis)
+     * If already processed: Return 200 OK (ignore duplicate)
+     * If new: Continue
+   - Parses webhook payload
+   - Updates payment status in Payment DB (status: SUCCESS)
+   - Stores webhook event in Audit Log DB
+   - Publishes event to Kafka: payment.success
+   - Returns 200 OK to gateway (within 200ms)
+
+7. Notification Service (consumes from Kafka)
+   - Receives payment.success event
+   - Sends email to user: "Payment successful"
+   - Sends SMS to user
+   - Sends push notification
+
+8. Order Service (consumes from Kafka)
+   - Receives payment.success event
+   - Updates order status to PAID
+   - Triggers order fulfillment
+
+9. User sees success page
+   - Frontend polls: GET /api/v1/payments/{paymentId}
+   - Returns status: SUCCESS
+
+
+FLOW 2: FAILED PAYMENT WITH RETRY
+----------------------------------
+
+1. User initiates payment (same as Flow 1, steps 1-4)
+
+2. Payment Gateway fails
+   - Reason: Network timeout, gateway unavailable
+   - Sends webhook: payment.failed
+
+3. Webhook Service
+   - Receives webhook
+   - Updates payment status in Payment DB (status: FAILED, retry_count: 0)
+   - Publishes event to Kafka: payment.failed
+
+4. Retry Service (consumes from Kafka)
+   - Receives payment.failed event
+   - Checks failure reason:
+     * Transient failure (timeout, network error): Retry
+     * Permanent failure (insufficient funds, invalid card): Don't retry
+   - Checks retry_count < 3
+   - Waits for exponential backoff (1s, 2s, 4s)
+   - Calls Payment Service: POST /api/v1/payments/{paymentId}/retry
+
+5. Payment Service retries
+   - Increments retry_count in DB
+   - Calls gateway API again
+   - Returns new redirect URL
+
+6. If retry succeeds:
+   - Follow Flow 1 (steps 5-9)
+
+7. If all retries fail (retry_count = 3):
+   - Update payment status: FAILED
+   - Move to Dead Letter Queue (DLQ)
+   - Send alert to admin
+   - Notify user: "Payment failed, please try again"
+
+
+FLOW 3: REFUND
+---------------
+
+1. User requests refund (or admin initiates)
+   - Frontend calls: POST /api/v1/refunds
+   - Request includes: payment_id, amount, reason
+
+2. API Gateway → Refund Service
+
+3. Refund Service
+   - Validates payment exists and status = SUCCESS
+   - Validates refund amount <= payment amount
+   - Checks if already refunded
+   - Creates refund record in DB (status: INITIATED)
+   - Calls payment gateway refund API
+   - Publishes event to Kafka: refund.initiated
+
+4. Payment Gateway processes refund
+   - Credits money back to user's account
+   - Sends webhook: refund.success
+
+5. Webhook Service
+   - Receives webhook
+   - Updates refund status in DB (status: SUCCESS)
+   - Updates payment status (REFUNDED or PARTIALLY_REFUNDED)
+   - Publishes event to Kafka: refund.success
+
+6. Notification Service
+   - Sends email/SMS to user: "Refund processed"
+
+7. Order Service
+   - Updates order status to REFUNDED
+
+
+FLOW 4: RECONCILIATION
+-----------------------
+
+1. Scheduled Job (daily at 2 AM)
+   - Reconciliation Service wakes up
+
+2. Reconciliation Service
+   - Fetches settlement report from Razorpay API (yesterday's transactions)
+   - Downloads CSV file with all payments
+
+3. Compare with our Payment DB
+   - For each payment in gateway report:
+     * Check if exists in our DB
+     * Check if status matches
+   - Flag discrepancies:
+     * Payment SUCCESS in gateway but FAILED in our DB
+     * Payment FAILED in gateway but SUCCESS in our DB
+     * Payment exists in gateway but not in our DB
+
+4. Generate Reconciliation Report
+   - Total payments: 10,000
+   - Matched: 9,998
+   - Unmatched: 2
+   - Discrepancies: [pay_123, pay_456]
+
+5. Store report in S3
+   - File: reconciliation_2024-01-30_razorpay.csv
+
+6. Send alert to finance team
+   - Email with report link
+   - Slack notification
+
+7. Manual review
+   - Finance team reviews discrepancies
+   - Manually reconciles via Admin dashboard
+
+
+FLOW 5: IDEMPOTENCY (Duplicate Request Handling)
+-------------------------------------------------
+
+1. User clicks "Pay Now" multiple times (network issue, impatient user)
+   - Request 1: POST /api/v1/payments (idempotency_key: abc123)
+   - Request 2: POST /api/v1/payments (idempotency_key: abc123) - duplicate
+
+2. Payment Service (Request 1)
+   - Checks Redis: idempotency:abc123 → Not found
+   - Creates payment (payment_id: pay_xyz)
+   - Stores in Redis: idempotency:abc123 → pay_xyz (TTL: 24 hours)
+   - Returns payment_id: pay_xyz
+
+3. Payment Service (Request 2 - arrives 2 seconds later)
+   - Checks Redis: idempotency:abc123 → Found (pay_xyz)
+   - Fetches payment from DB: pay_xyz
+   - Returns existing payment (no new payment created)
+   - User sees same payment_id
+
+Result: Only 1 payment created, no double-debit
+
+
+FLOW 6: CONCURRENT PAYMENT REQUESTS (Race Condition)
+-----------------------------------------------------
+
+Scenario: User clicks "Pay Now" twice simultaneously (2 browser tabs)
+
+1. Request 1 and Request 2 arrive at same time
+   - Both check Redis: idempotency:abc123 → Not found (race condition)
+
+2. Payment Service uses Distributed Lock (Redis)
+   - Request 1: Acquires lock on order_id (SET order:12345 LOCK NX EX 10)
+   - Request 2: Tries to acquire lock → Fails (lock already held)
+
+3. Request 1 proceeds
+   - Creates payment
+   - Stores idempotency key
+   - Releases lock
+
+4. Request 2 retries after lock released
+   - Checks idempotency key → Found
+   - Returns existing payment
+
+Result: Only 1 payment created, no double-debit
+
+
+================================================================================
+CAPACITY ESTIMATION - PAYMENT SYSTEM
+================================================================================
+
+ASSUMPTIONS:
+- 100 million daily active users (DAU)
+- 10% of users make a payment daily = 10 million payments/day
+- Peak traffic during sales: 3x normal = 30 million payments/day
+- Average payment size: 2 KB (metadata, status, etc.)
+
+TRAFFIC ESTIMATES:
+
+1. Payments per second (TPS)
+   - Normal: 10M / 86400 seconds = ~116 TPS
+   - Peak: 30M / 86400 seconds = ~347 TPS
+   - Design for: 1000 TPS (safety margin)
+
+2. Webhooks per second
+   - Same as payments: 1000 TPS
+   - Each payment generates 1-2 webhooks (success/failure)
+   - Design for: 2000 webhooks/second
+
+3. Payment status queries
+   - Users check status 3 times per payment (polling)
+   - 10M payments × 3 queries = 30M queries/day
+   - 30M / 86400 = ~347 QPS
+   - Design for: 1000 QPS
+
+4. Payment history queries
+   - 10% of users check history daily = 10M queries/day
+   - 10M / 86400 = ~116 QPS
+   - Design for: 500 QPS
+
+
+STORAGE ESTIMATES:
+
+1. Payment DB
+   - 10M payments/day × 2 KB = 20 GB/day
+   - 20 GB × 365 days = 7.3 TB/year
+   - Retention: 7 years = 51 TB
+   - With indexes (3x): 153 TB
+
+2. Audit Logs
+   - 10M payments × 5 events per payment × 1 KB = 50 GB/day
+   - 50 GB × 365 = 18.25 TB/year
+   - Retention: 10 years = 182.5 TB
+
+3. Redis Cache
+   - Idempotency keys: 10M keys × 100 bytes = 1 GB
+   - Payment status cache: 1M hot payments × 2 KB = 2 GB
+   - Total: ~5 GB (with overhead)
+
+4. Kafka
+   - 10M payments × 3 events × 1 KB = 30 GB/day
+   - Retention: 7 days = 210 GB
+
+
+BANDWIDTH ESTIMATES:
+
+1. Incoming (User → Payment Service)
+   - 1000 TPS × 2 KB = 2 MB/s = 16 Mbps
+
+2. Outgoing (Webhook Service → Kafka)
+   - 2000 TPS × 1 KB = 2 MB/s = 16 Mbps
+
+3. Total: ~50 Mbps (with overhead)
+
+
+SERVER ESTIMATES:
+
+1. Payment Service
+   - 1000 TPS, each request takes 100ms
+   - Concurrent requests: 1000 × 0.1 = 100
+   - Servers needed (assuming 50 concurrent requests per server): 2 servers
+   - With redundancy (3x): 6 servers
+
+2. Webhook Service
+   - 2000 TPS, each request takes 50ms
+   - Concurrent requests: 2000 × 0.05 = 100
+   - Servers needed: 2 servers
+   - With redundancy (3x): 6 servers
+
+3. Database
+   - PostgreSQL: 1 primary + 2 replicas = 3 servers
+   - Sharding: 10 shards × 3 servers = 30 servers (for scale)
+
+4. Redis
+   - 3 master + 3 replica = 6 servers
+
+5. Kafka
+   - 3 brokers (for replication factor 3)
+
+
+COST ESTIMATES (AWS):
+
+1. EC2 (servers)
+   - 20 servers × $100/month = $2,000/month
+
+2. RDS PostgreSQL
+   - 30 shards × $200/month = $6,000/month
+
+3. ElastiCache Redis
+   - 6 nodes × $100/month = $600/month
+
+4. MSK Kafka
+   - 3 brokers × $200/month = $600/month
+
+5. S3 (reconciliation reports, audit logs)
+   - 200 TB × $0.023/GB = $4,600/month
+
+6. Data transfer
+   - 50 Mbps × 2.6 TB/month × $0.09/GB = $234/month
+
+Total: ~$14,000/month = ~$168,000/year
+
+
+SCALABILITY:
+
+To handle 10x traffic (100M payments/day):
+- Horizontal scaling: Add more servers (auto-scaling)
+- Database sharding: Increase from 10 to 100 shards
+- Redis cluster: Add more nodes
+- Kafka: Increase partitions from 100 to 1000
+- Cost: ~$1.5M/year (10x current cost)
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. PROCESS PAYMENT
+POST /api/payments
+{"amount": 99.99, "currency": "USD", "payment_method": "credit_card", "idempotency_key": "key_123"}
+Response (201): {"payment_id": "pay_abc123", "status": "succeeded"}
+
+2. GET PAYMENT STATUS
+GET /api/payments/pay_abc123
+Response (200): {"payment_id": "pay_abc123", "status": "succeeded", "amount": 99.99}
+
+3. REFUND PAYMENT
+POST /api/payments/pay_abc123/refund
+{"amount": 99.99}
+Response (201): {"refund_id": "ref_xyz789", "status": "succeeded"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 402 Payment Required, 409 Duplicate Payment
+
+INTERVIEW Q&A:
+Q: How do you prevent double-charging?
+A: Idempotency keys - store in Redis/DB, return same response if duplicate request
+
+Q: What is 3D Secure?
+A: Additional authentication step for credit cards (redirect to bank for verification)
+
+Q: What API endpoints?
+A: POST /api/payments, GET /api/payments/:id, POST /api/payments/:id/refund
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

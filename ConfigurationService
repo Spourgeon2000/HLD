@@ -1,0 +1,338 @@
+================================================================================
+CONFIGURATION SERVICE - CENTRALIZED CONFIG MANAGEMENT
+================================================================================
+🟢 LEVEL 1 - EASY (Key-value store, versioning, notifications)
+
+PROBLEM: Manage configuration for distributed services
+- Centralized configuration storage
+- Dynamic updates (no restart)
+- Version control
+- Environment-specific configs (dev, staging, prod)
+
+KEY CHALLENGES:
+1. CENTRALIZATION: Single source of truth
+2. DYNAMIC UPDATES: Update config without restart
+3. VERSIONING: Track config changes
+4. CONSISTENCY: All services see same config
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. CONFIG STORAGE ⭐ CORE
+   - Store key-value pairs
+   - Hierarchical structure (app/service/key)
+   - Environment-specific (dev, staging, prod)
+
+2. DYNAMIC UPDATES
+   - Update config without restart
+   - Notify services of changes
+   - Watch for changes
+
+3. VERSIONING
+   - Track config history
+   - Rollback to previous version
+   - Audit trail
+
+4. ACCESS CONTROL
+   - Authentication
+   - Authorization (who can update)
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. AVAILABILITY
+   - 99.99% uptime (critical for all services)
+   - Multi-node cluster (3-5 nodes)
+   - Leader election for writes
+
+2. CONSISTENCY
+   - Strong consistency (all services see same config)
+   - Use Raft/Paxos consensus
+
+3. LATENCY
+   - Read: <10ms (p95)
+   - Write: <100ms (p95)
+   - Watch notification: <1s
+
+4. SCALABILITY
+   - Support 10K services
+   - Handle 100K reads/sec
+   - Writes are rare (100/sec)
+
+5. DURABILITY
+   - Persist to disk (WAL + snapshots)
+   - Replicate to 3+ nodes
+
+6. SECURITY
+   - TLS for all communication
+   - RBAC for access control
+   - Encrypt sensitive values (passwords, API keys)
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Services    │
+                    │  (Clients)   │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Config Service       │
+              │   (API)                │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ Redis Cache   │  │ Kafka         │
+│ (Config,      │  │               │  │ (Change       │
+│  Versions)    │  │               │  │  Events)      │
+└───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+CONFIG SERVICE:
+```python
+class ConfigService:
+    def __init__(self, db, redis, kafka):
+        self.db = db
+        self.redis = redis
+        self.kafka = kafka
+    
+    def get(self, app, environment, key):
+        // Check cache first
+        cacheKey = f"config:{app}:{environment}:{key}"
+        value = self.redis.get(cacheKey)
+        
+        if value:
+            return value
+        
+        // Cache miss: Query database
+        config = self.db.query("SELECT value FROM configs WHERE app=? AND environment=? AND key=?",
+                               app, environment, key)
+        
+        if config:
+            // Cache for 5 minutes
+            self.redis.set(cacheKey, config.value, EX=300)
+            return config.value
+        
+        return None
+    
+    def set(self, app, environment, key, value, userId):
+        // Get current version
+        current = self.db.query("SELECT version FROM configs WHERE app=? AND environment=? AND key=?",
+                                app, environment, key)
+        
+        newVersion = (current.version + 1) if current else 1
+        
+        // Update config
+        self.db.execute("INSERT INTO configs (app, environment, key, value, version, updated_by) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (app, environment, key) DO UPDATE SET value=?, version=?, updated_by=?, updated_at=NOW()",
+                        app, environment, key, value, newVersion, userId, value, newVersion, userId)
+        
+        // Save to history
+        self.db.insert("INSERT INTO config_history (app, environment, key, value, version, updated_by) VALUES (?, ?, ?, ?, ?, ?)",
+                       app, environment, key, value, newVersion, userId)
+        
+        // Invalidate cache
+        cacheKey = f"config:{app}:{environment}:{key}"
+        self.redis.delete(cacheKey)
+        
+        // Publish change event
+        self.kafka.publish("config.changed", {
+            "app": app,
+            "environment": environment,
+            "key": key,
+            "value": value,
+            "version": newVersion
+        })
+        
+        return newVersion
+    
+    def getAll(self, app, environment):
+        // Get all configs for app/environment
+        configs = self.db.query("SELECT key, value FROM configs WHERE app=? AND environment=?",
+                                app, environment)
+        
+        return {config.key: config.value for config in configs}
+    
+    def rollback(self, app, environment, key, version):
+        // Get config from history
+        historical = self.db.query("SELECT value FROM config_history WHERE app=? AND environment=? AND key=? AND version=?",
+                                   app, environment, key, version)
+        
+        if not historical:
+            return None
+        
+        // Set to historical value
+        return self.set(app, environment, key, historical.value, "system")
+
+# Usage
+configService = ConfigService(db, redis, kafka)
+
+# Set config
+configService.set("user-service", "prod", "database.host", "db.prod.example.com", userId=123)
+
+# Get config
+dbHost = configService.get("user-service", "prod", "database.host")
+print(f"Database host: {dbHost}")
+
+# Rollback
+configService.rollback("user-service", "prod", "database.host", version=5)
+```
+
+CLIENT (Watch for changes):
+```python
+class ConfigClient:
+    def __init__(self, configService, app, environment):
+        self.configService = configService
+        self.app = app
+        self.environment = environment
+        self.cache = {}
+        self.callbacks = {}
+        
+        // Start watching for changes
+        Thread(target=self.watchChanges, daemon=True).start()
+    
+    def get(self, key, default=None):
+        if key not in self.cache:
+            value = self.configService.get(self.app, self.environment, key)
+            self.cache[key] = value if value else default
+        
+        return self.cache[key]
+    
+    def watch(self, key, callback):
+        // Register callback for config changes
+        self.callbacks[key] = callback
+    
+    def watchChanges(self):
+        // Subscribe to config change events
+        consumer = kafka.consumer("config.changed")
+        
+        for message in consumer:
+            event = message.value
+            
+            if event["app"] == self.app and event["environment"] == self.environment:
+                key = event["key"]
+                value = event["value"]
+                
+                // Update cache
+                self.cache[key] = value
+                
+                // Call callback
+                if key in self.callbacks:
+                    self.callbacks[key](value)
+
+# Usage
+config = ConfigClient(configService, "user-service", "prod")
+
+# Get config
+dbHost = config.get("database.host")
+print(f"Database host: {dbHost}")
+
+# Watch for changes
+def onDatabaseHostChange(newValue):
+    print(f"Database host changed to: {newValue}")
+    // Reconnect to new database
+    reconnectDatabase(newValue)
+
+config.watch("database.host", onDatabaseHostChange)
+```
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE configs (
+    config_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    app VARCHAR(100),
+    environment VARCHAR(20),
+    key VARCHAR(255),
+    value TEXT,
+    version INT,
+    updated_by BIGINT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE INDEX idx_app_env_key (app, environment, key)
+);
+
+CREATE TABLE config_history (
+    history_id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    app VARCHAR(100),
+    environment VARCHAR(20),
+    key VARCHAR(255),
+    value TEXT,
+    version INT,
+    updated_by BIGINT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_app_env_key_version (app, environment, key, version)
+);
+```
+
+================================================================================
+COMPARISON WITH ALTERNATIVES
+================================================================================
+
+SPRING CLOUD CONFIG:
+- ✅ Git-backed (version control)
+- ✅ Spring Boot integration
+- ❌ Java-only
+
+CONSUL:
+- ✅ Key-value store
+- ✅ Service discovery
+- ✅ Health checks
+- ❌ More complex
+
+ETCD:
+- ✅ Distributed
+- ✅ Strong consistency
+- ✅ Watch API
+- ❌ More complex
+
+ZOOKEEPER:
+- ✅ Distributed
+- ✅ Strong consistency
+- ❌ Complex
+- ❌ Not designed for config
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. GET CONFIG
+GET /api/config/{key}
+Response (200): {"key": "db_host", "value": "localhost", "version": 5}
+
+2. SET CONFIG
+POST /api/config
+{"key": "db_host", "value": "prod-db.example.com"}
+Response (201): {"key": "db_host", "version": 6}
+
+3. WATCH CONFIG (Long Polling)
+GET /api/config/{key}/watch?version=5
+Response (200): {"key": "db_host", "value": "prod-db.example.com", "version": 6}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 304 Not Modified, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do services get config updates?
+A: Long polling or WebSocket to watch for changes
+
+Q: How do you ensure consistency?
+A: Use etcd/Consul with strong consistency guarantees
+
+Q: What API endpoints?
+A: GET /api/config/{key}, POST /api/config, GET /api/config/{key}/watch
+
+COST: ~$500/month
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

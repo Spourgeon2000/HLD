@@ -1,0 +1,766 @@
+================================================================================
+GOOGLE DOCS WITH SCALABLE LINK SHARING (HOT HITS)
+================================================================================
+🔴 LEVEL 4 - GOOGLE/UBER HARD (Viral sharing, thundering herd, cache stampede)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Link sharing, permissions)
+4-6 min   | Non-Functional Requirements (Handle viral links!)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Cache Strategy & Thundering Herd Prevention
+35-40 min | Database Schema & Sharding
+40-50 min | Data Flows (Share, Access, Revoke)
+50-60 min | Deep Dives (Hot hits, Cache stampede, Rate limiting)
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: A document link goes viral (e.g., shared on Twitter, Reddit)
+- Normal: 10 views/sec
+- Viral: 1M views/sec (100,000x spike!)
+- Challenge: Don't crash the system, maintain <100ms latency
+
+REAL-WORLD EXAMPLES:
+- Google Doc shared by celebrity: 10M views in 1 hour
+- Public announcement document: 5M concurrent viewers
+- Viral meme document: Sustained 1M requests/sec
+
+KEY CHALLENGES:
+1. Thundering herd problem (cache miss → DB overload)
+2. Cache stampede (many requests for same uncached item)
+3. Permission checks at scale (1M permission checks/sec)
+4. Rate limiting (prevent abuse)
+5. Analytics (track views without slowing down access)
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. LINK SHARING ⭐ CORE
+   - Generate shareable link (short URL)
+   - Permission levels: VIEW, COMMENT, EDIT
+   - Link types: ANYONE_WITH_LINK, SPECIFIC_PEOPLE, PUBLIC
+   - Expiration time (optional)
+   - Password protection (optional)
+
+2. ACCESS CONTROL
+   - Check permissions before granting access
+   - Support for: Owner, Editors, Commenters, Viewers
+   - Domain-restricted sharing (e.g., only @company.com)
+   - Revoke access instantly
+
+3. ANALYTICS
+   - Track view count
+   - Track unique viewers
+   - Track geographic distribution
+   - Track access patterns (time-series)
+
+4. RATE LIMITING
+   - Per IP: 100 requests/min
+   - Per document: 1M requests/sec (viral threshold)
+   - Per user: 1000 requests/min
+
+5. CACHING
+   - Cache document content
+   - Cache permission metadata
+   - Cache analytics (eventual consistency OK)
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. SCALABILITY: Handle 1M requests/sec for single document (viral scenario)
+2. LATENCY: <100ms for cached content, <500ms for uncached
+3. AVAILABILITY: 99.99% (max 52 min downtime/year)
+4. CONSISTENCY: Eventual consistency for analytics, strong for permissions
+5. CACHE HIT RATIO: >95% for hot documents
+6. THUNDERING HERD: Prevent cache stampede (critical!)
+7. SECURITY: Prevent unauthorized access, DDoS protection
+8. COST: Optimize for CDN/cache usage (reduce origin hits)
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 100M documents total
+- 1% go viral (1M documents)
+- Top 0.01% get 1M views/sec (1000 documents)
+- Average document: 100KB
+- 99% of traffic is reads (viral links are read-heavy)
+
+TRAFFIC:
+- Normal: 10K requests/sec (across all documents)
+- Viral spike: 1M requests/sec (single document)
+- Peak: 10M requests/sec (10 viral documents simultaneously)
+
+STORAGE:
+- Documents: 100M × 100KB = 10 PB
+- Metadata: 100M × 1KB = 100 GB
+- Analytics: 1M viral docs × 10MB = 10 TB
+
+BANDWIDTH:
+- Normal: 10K req/sec × 100KB = 1 GB/sec = 8 Gbps
+- Viral: 1M req/sec × 100KB = 100 GB/sec = 800 Gbps
+- CDN offload: 95% → Origin: 40 Gbps
+
+CACHE:
+- Hot documents (top 1%): 1M × 100KB = 100 GB
+- CDN cache: 1 TB (distributed globally)
+- Redis cache: 100 GB (metadata + permissions)
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+                    ┌──────────────┐
+                    │    Client    │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   CDN (CloudFront)     │ ← 95% cache hit
+              │   (1 TB cache)         │
+              └────────────┬───────────┘
+                           │ 5% cache miss
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ Rate Limiter  │  │ Permission    │  │ Document      │
+│ Service       │  │ Service       │  │ Service       │
+│ (Redis)       │  │ (Cache-aside) │  │ (Read-heavy)  │
+
+
+
+================================================================================
+CORE SERVICES
+================================================================================
+
+1. CDN (CLOUDFRONT/CLOUDFLARE) ⭐ CRITICAL FOR VIRAL LINKS
+   - Edge locations: 200+ globally
+   - Cache TTL: 1 hour for documents, 5 min for metadata
+   - Cache key: documentId + version + permissions
+   - Invalidation: On document update or permission change
+   - 95% cache hit ratio (reduces origin load by 20x)
+
+2. RATE LIMITER SERVICE
+   - Algorithm: Token bucket (allows bursts)
+   - Per IP: 100 requests/min (prevent scraping)
+   - Per document: 1M requests/sec (viral threshold)
+   - Per user: 1000 requests/min
+   - Implementation: Redis with sliding window
+
+3. PERMISSION SERVICE
+   - Check if user can access document
+   - Cache permissions in Redis (TTL: 5 min)
+   - Invalidate cache on permission change
+   - Fast path: Check cache first (99% hit rate)
+   - Slow path: Query database (1% miss rate)
+
+4. DOCUMENT SERVICE
+   - Serve document content
+   - Read-heavy (99% reads, 1% writes)
+   - Cache in CDN + Redis
+   - Read replicas: 10 (distribute read load)
+
+5. ANALYTICS SERVICE
+   - Track views asynchronously (don't block access)
+   - Kafka for event streaming
+   - ClickHouse for analytics queries
+   - Batch processing (aggregate every 1 min)
+
+
+================================================================================
+DEEP DIVE: THUNDERING HERD PREVENTION
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: Cache Stampede
+- Document goes viral
+- Cache expires or is empty
+- 1M requests hit at same time
+- All miss cache → All query database
+- Database overloaded → Crashes
+
+SOLUTION 1: Request Coalescing (Deduplication)
+- First request: Query database, populate cache
+- Concurrent requests: Wait for first request to complete
+- Implementation: Distributed lock (Redis)
+
+PSEUDOCODE:
+```
+function getDocument(docId):
+    // Try cache first
+    doc = cache.get(docId)
+    if doc != null:
+        return doc
+
+    // Acquire lock (only one request proceeds)
+    lock = redis.lock("doc:" + docId, ttl=10s)
+    if lock.acquired:
+        try:
+            // Double-check cache (might be populated by now)
+            doc = cache.get(docId)
+            if doc != null:
+                return doc
+
+            // Query database
+            doc = database.query(docId)
+
+            // Populate cache
+            cache.set(docId, doc, ttl=1h)
+
+            return doc
+        finally:
+            lock.release()
+    else:
+        // Wait for lock holder to populate cache
+        sleep(100ms)
+        return getDocument(docId)  // Retry
+```
+
+SOLUTION 2: Probabilistic Early Expiration
+- Don't wait for cache to fully expire
+- Refresh cache before expiration (with probability)
+- Prevents all requests from missing cache simultaneously
+
+PSEUDOCODE:
+```
+function getDocument(docId):
+    entry = cache.getWithTTL(docId)
+    if entry == null:
+        return fetchAndCache(docId)
+
+    // Probabilistic early refresh
+    timeLeft = entry.ttl
+    totalTTL = 3600  // 1 hour
+    delta = totalTTL - timeLeft
+
+    // Probability increases as expiration approaches
+    probability = delta / totalTTL
+
+    if random() < probability:
+        // Async refresh (don't block)
+        asyncRefresh(docId)
+
+    return entry.value
+```
+
+SOLUTION 3: Cache Warming
+- Pre-populate cache for trending documents
+- Monitor access patterns
+- If document gets >1000 views/min → Warm cache
+- Implementation: Background job
+
+SOLUTION 4: Negative Caching
+- Cache "document not found" responses
+- Prevents repeated queries for non-existent documents
+- TTL: 1 min (short, in case document is created)
+
+
+================================================================================
+DEEP DIVE: PERMISSION CHECKS AT SCALE
+================================================================================
+
+CHALLENGE: 1M permission checks/sec for viral document
+
+NAIVE APPROACH (SLOW):
+- For each request: Query database for permissions
+- Latency: 50ms per query
+- Throughput: 20 requests/sec per DB connection
+- Need 50,000 connections → Impossible!
+
+OPTIMIZED APPROACH:
+
+LAYER 1: CDN-Level Permissions (Public documents)
+- If document is PUBLIC → Serve from CDN directly
+- No permission check needed
+- Handles 95% of viral traffic
+
+LAYER 2: Redis Cache (Shared links)
+- Cache permission metadata: {docId: {type: "ANYONE_WITH_LINK", level: "VIEW"}}
+- TTL: 5 min
+- Cache hit ratio: 99%
+- Latency: 1ms
+
+LAYER 3: Database (Private documents)
+- Only for cache misses (1% of traffic)
+- Read replicas: 10
+- Connection pooling: 100 connections per replica
+- Throughput: 10,000 queries/sec
+
+PERMISSION CACHE KEY:
+- Key: "perm:{docId}:{userId}"
+- Value: {"canView": true, "canEdit": false, "expiresAt": timestamp}
+- TTL: 5 min (balance between freshness and performance)
+
+INVALIDATION:
+- On permission change: Delete cache entry
+- On document deletion: Delete all related cache entries
+- Use Redis pub/sub to notify all servers
+
+
+================================================================================
+DEEP DIVE: ANALYTICS WITHOUT SLOWING DOWN ACCESS
+================================================================================
+
+CHALLENGE: Track 1M views/sec without impacting latency
+
+NAIVE APPROACH (SLOW):
+- For each view: INSERT into analytics table
+- Database becomes bottleneck
+- Latency increases to 500ms+
+
+OPTIMIZED APPROACH:
+
+STEP 1: Async Event Logging
+- Don't block user request
+- Fire-and-forget event to Kafka
+- Latency impact: <1ms
+
+STEP 2: Stream Processing
+- Kafka consumers aggregate events
+- Window: 1 minute
+- Output: {docId: viewCount, uniqueViewers: count}
+
+STEP 3: Batch Write to Analytics DB
+- Write aggregated data to ClickHouse
+- Batch size: 10,000 events
+- Frequency: Every 1 minute
+
+STEP 4: Real-time Approximation
+- Use HyperLogLog for unique viewers (probabilistic)
+- Memory: 12 KB per document (vs 1 GB for exact count)
+- Accuracy: 99%
+
+ARCHITECTURE:
+```
+Client → Document Service → Kafka (async)
+                              ↓
+                         Stream Processor (Flink/Spark)
+                              ↓
+                         ClickHouse (analytics DB)
+                              ↓
+                         Dashboard (Grafana)
+```
+
+TRADE-OFF:
+- Real-time accuracy: 99% (good enough for analytics)
+- Latency: <1ms impact on user request
+- Cost: Kafka + stream processing infrastructure
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+TABLE: documents
+--------------------------------------------------------------------------------
+docId           UUID PRIMARY KEY
+title           VARCHAR(255)
+ownerId         UUID FOREIGN KEY REFERENCES users(userId)
+content         TEXT (or S3 URL for large docs)
+version         INT DEFAULT 1
+createdAt       TIMESTAMP DEFAULT NOW()
+updatedAt       TIMESTAMP DEFAULT NOW()
+isPublic        BOOLEAN DEFAULT FALSE
+viewCount       BIGINT DEFAULT 0 (cached, updated async)
+
+INDEXES:
+- PRIMARY KEY (docId)
+- INDEX (ownerId, createdAt)
+
+
+TABLE: share_links
+--------------------------------------------------------------------------------
+linkId          UUID PRIMARY KEY (short URL maps to this)
+docId           UUID FOREIGN KEY REFERENCES documents(docId)
+createdBy       UUID FOREIGN KEY REFERENCES users(userId)
+permissionLevel VARCHAR(50) (VIEW, COMMENT, EDIT)
+linkType        VARCHAR(50) (ANYONE_WITH_LINK, SPECIFIC_PEOPLE, PUBLIC)
+expiresAt       TIMESTAMP (NULL = never expires)
+password        VARCHAR(255) ENCRYPTED (NULL = no password)
+createdAt       TIMESTAMP DEFAULT NOW()
+isActive        BOOLEAN DEFAULT TRUE
+
+INDEXES:
+- PRIMARY KEY (linkId)
+- INDEX (docId, isActive)
+- INDEX (expiresAt) - for cleanup job
+
+
+TABLE: permissions
+--------------------------------------------------------------------------------
+permissionId    UUID PRIMARY KEY
+docId           UUID FOREIGN KEY REFERENCES documents(docId)
+userId          UUID FOREIGN KEY REFERENCES users(userId)
+permissionLevel VARCHAR(50) (OWNER, EDITOR, COMMENTER, VIEWER)
+grantedBy       UUID FOREIGN KEY REFERENCES users(userId)
+grantedAt       TIMESTAMP DEFAULT NOW()
+
+INDEXES:
+- PRIMARY KEY (permissionId)
+- UNIQUE (docId, userId)
+- INDEX (userId) - for listing user's documents
+
+
+TABLE: analytics_events (ClickHouse)
+--------------------------------------------------------------------------------
+eventId         UUID
+docId           UUID
+userId          UUID (NULL for anonymous)
+eventType       VARCHAR(50) (VIEW, EDIT, COMMENT, SHARE)
+ipAddress       VARCHAR(45)
+userAgent       VARCHAR(255)
+country         VARCHAR(50)
+timestamp       TIMESTAMP
+
+PARTITIONING:
+- Partition by timestamp (daily partitions)
+- TTL: 90 days (auto-delete old data)
+
+INDEXES:
+- INDEX (docId, timestamp)
+- INDEX (userId, timestamp)
+
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+📌 SHARE LINK FLOW
+================================================================================
+
+STEP 1: User creates share link
+- POST /documents/{docId}/share
+- Body: {permissionLevel: "VIEW", linkType: "ANYONE_WITH_LINK", expiresAt: "2026-12-31"}
+
+STEP 2: Link Generator Service
+- Generate unique linkId (UUID)
+- Create short URL: docs.app/s/{shortCode}
+- Store mapping: shortCode → linkId
+
+STEP 3: Store in database
+- INSERT INTO share_links (linkId, docId, permissionLevel, linkType, expiresAt)
+- Return short URL to user
+
+STEP 4: Pre-warm cache (optional)
+- If document is likely to go viral (owner has many followers)
+- Pre-populate CDN cache
+- Pre-populate Redis cache with permissions
+
+LATENCY: ~50ms
+
+
+📌 ACCESS LINK FLOW (VIRAL SCENARIO)
+================================================================================
+
+STEP 1: User clicks link
+- GET /s/{shortCode}
+
+STEP 2: CDN check (95% cache hit)
+- If document is PUBLIC and cached → Serve from CDN
+- Latency: 10-50ms (edge location)
+- DONE! (No origin hit)
+
+STEP 3: CDN miss → Load Balancer
+- Route to nearest API server
+- Check rate limiter (Redis)
+
+STEP 4: Rate Limiter check
+- Check: IP, document, user limits
+- If exceeded → Return 429 Too Many Requests
+- Latency: 1ms
+
+STEP 5: Permission Service
+- Check Redis cache: "perm:{docId}:{userId}"
+- Cache hit (99%) → Proceed
+- Cache miss (1%) → Query database
+
+STEP 6: Document Service
+- Check Redis cache: "doc:{docId}"
+- Cache hit (95%) → Return document
+- Cache miss (5%) → Query database or S3
+
+STEP 7: Analytics (async, non-blocking)
+- Fire event to Kafka: {docId, userId, eventType: "VIEW", timestamp}
+- Latency impact: <1ms
+
+STEP 8: Return document to user
+- HTTP 200 OK
+- Headers: Cache-Control: public, max-age=3600
+
+TOTAL LATENCY:
+- CDN hit: 10-50ms (95% of requests)
+- Cache hit: 50-100ms (4% of requests)
+- Cache miss: 200-500ms (1% of requests)
+
+
+📌 REVOKE ACCESS FLOW
+================================================================================
+
+STEP 1: Owner revokes link
+- DELETE /documents/{docId}/share/{linkId}
+
+STEP 2: Update database
+- UPDATE share_links SET isActive = FALSE WHERE linkId = ?
+
+STEP 3: Invalidate caches (CRITICAL!)
+- Delete Redis cache: "perm:{docId}:*"
+- Invalidate CDN cache: POST /invalidate {path: "/s/{shortCode}"}
+- Publish to Redis pub/sub: "invalidate:{docId}"
+
+STEP 4: All servers receive invalidation
+- Clear local caches
+- Next request will re-check permissions
+
+LATENCY: ~100ms (cache invalidation is async)
+CONSISTENCY: Eventual (up to 5 min for CDN, 1 min for Redis)
+
+
+================================================================================
+TRADE-OFFS & DESIGN DECISIONS
+================================================================================
+
+1. CDN CACHING vs ORIGIN SERVING
+   ✅ Chosen: Aggressive CDN caching (1 hour TTL)
+   - Reason: Handle viral traffic (1M req/sec)
+   - Trade-off: Stale data for up to 1 hour after update
+   - Mitigation: Cache invalidation on document update
+
+2. EVENTUAL CONSISTENCY vs STRONG CONSISTENCY (for analytics)
+   ✅ Chosen: Eventual consistency
+   - Reason: Analytics don't need real-time accuracy
+   - Trade-off: View count may be off by 1-2% for 1 minute
+   - Benefit: 100x lower latency, 10x lower cost
+
+3. REQUEST COALESCING vs CACHE STAMPEDE
+   ✅ Chosen: Request coalescing (distributed lock)
+   - Reason: Prevent database overload during cache miss
+   - Trade-off: Slightly higher latency for concurrent requests (100ms wait)
+   - Alternative: Probabilistic early expiration (more complex)
+
+4. REDIS vs MEMCACHED (for caching)
+   ✅ Chosen: Redis
+   - Reason: Pub/sub for cache invalidation, distributed locks
+   - Trade-off: Higher memory usage than Memcached
+   - Benefit: More features (TTL, data structures)
+
+5. CLICKHOUSE vs POSTGRESQL (for analytics)
+   ✅ Chosen: ClickHouse
+   - Reason: Optimized for time-series analytics, 100x faster queries
+   - Trade-off: Not ACID compliant, eventual consistency
+   - Use case: Analytics queries (not transactional)
+
+
+================================================================================
+SCALABILITY & PERFORMANCE OPTIMIZATION
+================================================================================
+
+1. CDN OPTIMIZATION
+   - Edge locations: 200+ globally
+   - Cache hit ratio: 95% (reduces origin load by 20x)
+   - Cost: $0.085/GB (vs $0.09/GB for origin bandwidth)
+   - Savings: 95% × $0.09 = $0.0855/GB saved
+
+2. REDIS CLUSTER
+   - Sharding: 10 nodes (by docId hash)
+   - Each node: 64 GB RAM
+   - Total capacity: 640 GB (6.4M documents cached)
+   - Replication: 3x (high availability)
+
+3. DATABASE READ REPLICAS
+   - Primary: 1 (writes only)
+   - Replicas: 10 (reads only)
+   - Read/write ratio: 99:1
+   - Load distribution: 99% on replicas, 1% on primary
+
+4. KAFKA PARTITIONING
+   - Topic: analytics-events
+   - Partitions: 100 (for 1M events/sec)
+   - Partition key: docId (ensures ordering per document)
+   - Retention: 7 days
+
+5. RATE LIMITING TIERS
+   - Free tier: 100 req/min per IP
+   - Paid tier: 1000 req/min per user
+   - Enterprise: 10,000 req/min per user
+   - Prevents abuse, ensures fair usage
+
+
+================================================================================
+MONITORING & OBSERVABILITY
+================================================================================
+
+KEY METRICS:
+- Request rate (total, per document)
+- Cache hit ratio (CDN, Redis)
+- Latency (p50, p95, p99)
+- Error rate (4xx, 5xx)
+- Rate limit hits (per tier)
+- Database query latency
+- Kafka consumer lag
+
+ALERTS:
+- Cache hit ratio < 90% (MEDIUM)
+- Latency p99 > 500ms (HIGH)
+- Error rate > 1% (HIGH)
+- Rate limit hits > 10% of requests (MEDIUM)
+- Database connections > 80% (HIGH)
+- Kafka consumer lag > 1000 events (MEDIUM)
+
+DASHBOARDS:
+- Real-time request rate (per document)
+- Top 10 viral documents
+- Geographic distribution of traffic
+- Cache performance (hit ratio, eviction rate)
+- Database performance (query latency, connection pool)
+
+
+================================================================================
+CAPACITY PLANNING
+================================================================================
+
+COMPUTE:
+- API servers: 100 instances (c5.xlarge) - $15K/month
+- Rate limiter: 10 Redis nodes (r5.large) - $3K/month
+- Permission cache: 10 Redis nodes (r5.xlarge) - $6K/month
+- Total: ~$24K/month
+
+STORAGE:
+- Documents: 10 PB (S3) - $230K/month
+- Metadata: 100 GB (PostgreSQL) - $500/month
+- Analytics: 10 TB (ClickHouse) - $5K/month
+- Total: ~$235K/month
+
+NETWORK:
+- CDN: 800 Gbps × 95% = 760 Gbps offloaded
+- CDN cost: 760 Gbps × 86400 sec/day × 30 days × $0.085/GB = $17M/month
+- Origin: 40 Gbps × $0.09/GB = $900K/month
+- Total: ~$18M/month
+
+TOTAL COST: ~$18.3M/month for 1M req/sec viral traffic
+
+COST OPTIMIZATION:
+- Without CDN: $18M + $17M = $35M/month
+- Savings: $17M/month (48% reduction)
+
+
+================================================================================
+ADVANCED TOPICS (BONUS)
+================================================================================
+
+1. GEOFENCING
+   - Restrict access by country/region
+   - Implementation: Check IP geolocation
+   - Use case: Compliance (GDPR, data residency)
+
+2. WATERMARKING
+   - Add unique watermark per viewer
+   - Track leaks (who shared screenshot)
+   - Implementation: Dynamic image generation
+
+3. EXPIRING LINKS
+   - Auto-expire after N views or N days
+   - Implementation: Counter in Redis, cron job for cleanup
+
+4. LINK ANALYTICS
+   - Track: Who viewed, when, from where
+   - Heatmap: Which parts of document were viewed
+   - Implementation: ClickHouse + Grafana
+
+5. ABUSE DETECTION
+   - Detect scraping bots (high request rate, no user agent)
+   - Detect credential stuffing (many failed auth attempts)
+   - Implementation: ML model on access patterns
+
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+        │                  ▼                  │
+        │          ┌───────────────┐          │
+        │          │ PermissionDB  │          │
+        │          │ (PostgreSQL)  │          │
+        │          └───────────────┘          │
+        │                                     │
+        └─────────────────┬───────────────────┘
+                          │
+                          ▼
+                  ┌───────────────┐
+                  │ DocumentDB    │
+                  │ (PostgreSQL)  │
+                  └───────┬───────┘
+                          │
+                          ▼
+                  ┌───────────────┐
+                  │ S3 (Storage)  │
+                  └───────────────┘
+
+
+          ┌──────────────────────────────────────────┐
+          │  Supporting Services                     │
+          ├──────────────────────────────────────────┤
+          │  • Analytics Service (Kafka → ClickHouse)│
+          │  • Link Generator (Short URL service)    │
+          │  • Cache Warmer (Pre-populate hot docs)  │
+          │  • Monitoring (Prometheus + Grafana)     │
+          └──────────────────────────────────────────┘
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. CREATE SHARE LINK
+POST /api/documents/doc_123/share
+{"permission": "view", "expires_at": "2024-12-31T23:59:59Z"}
+Response (201): {"share_url": "https://docs.google.com/d/abc123", "share_id": "share_456"}
+
+2. ACCESS SHARED DOCUMENT
+GET /d/abc123
+Response (200): {"document_id": "doc_123", "content": "...", "permission": "view"}
+Response (403): {"error": "access_denied", "message": "Link expired or revoked"}
+
+3. REVOKE SHARE LINK
+DELETE /api/shares/share_456
+Response (204)
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 204 No Content, 403 Forbidden, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you generate share links?
+A: Base62 encoding of share_id, store mapping in database
+
+Q: How do you check permissions?
+A: Cache permissions in Redis, check on every request
+
+Q: What API endpoints?
+A: POST /api/documents/:id/share, GET /d/:share_code, DELETE /api/shares/:id
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+

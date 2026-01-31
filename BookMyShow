@@ -1,0 +1,869 @@
+================================================================================
+BOOKMYSHOW - MOVIE TICKET BOOKING SYSTEM
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Concurrency, seat locking, inventory management)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Search, Book, Payment)
+4-6 min   | Non-Functional Requirements (Concurrency, Consistency)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: Seat Locking & Concurrency Control
+35-45 min | Deep Dive: Inventory Management
+45-50 min | Deep Dive: Payment & Idempotency
+50-55 min | Data Flows (Search, Book, Payment)
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build ticket booking system like BookMyShow/Fandango
+- Users search for movies, theaters, showtimes
+- Users select seats and book tickets
+- Handle high concurrency (1000s of users booking same show)
+- Prevent double-booking (same seat sold twice)
+- Handle payment failures gracefully
+
+REAL-WORLD EXAMPLES:
+- BookMyShow: India's largest ticketing platform
+- Fandango: US movie ticketing
+- Ticketmaster: Concert/event ticketing
+- Eventbrite: Event ticketing
+
+KEY CHALLENGES:
+1. CONCURRENCY: 1000s of users trying to book same seats
+2. CONSISTENCY: Never double-book a seat
+3. SEAT LOCKING: Hold seats during payment (but release if abandoned)
+4. PAYMENT FAILURES: Handle failures gracefully (retry, refund)
+5. SCALABILITY: Handle 10K bookings/sec during peak (new movie release)
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. SEARCH & BROWSE ⭐ CORE
+   - Search movies by name, genre, language, location
+   - Browse theaters near user (geolocation)
+   - View showtimes for selected movie/theater
+   - View seat availability (real-time)
+
+2. SEAT SELECTION & BOOKING
+   - View seat map (available, booked, locked)
+   - Select multiple seats
+   - Lock seats for 10 minutes (during payment)
+   - Release seats if payment not completed
+
+3. PAYMENT
+   - Process payment (credit card, UPI, wallet)
+   - Generate booking confirmation
+   - Send confirmation email/SMS
+   - Handle payment failures (retry, cancel)
+
+4. BOOKING MANAGEMENT
+   - View booking history
+   - Cancel booking (with refund policy)
+   - Download/print tickets
+
+5. ADMIN FEATURES
+   - Add/update movies, theaters, shows
+   - Set pricing (different prices for different seats)
+   - View analytics (revenue, occupancy)
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+1. CONSISTENCY: Strong consistency for seat booking (no double-booking)
+2. AVAILABILITY: 99.9% (can tolerate brief downtime)
+3. LATENCY: <500ms for search, <2 seconds for booking
+4. CONCURRENCY: Handle 10K concurrent bookings
+5. SCALABILITY: 10K bookings/sec during peak
+6. DURABILITY: Don't lose bookings (replicate to multiple DBs)
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 1000 cities, 10 theaters per city, 10 screens per theater = 100K screens
+- Each screen: 200 seats, 4 shows/day
+- 50% occupancy on average
+- Peak: New movie release (80% occupancy, 10x traffic)
+
+TRAFFIC:
+- Bookings/day: 100K screens × 4 shows × 200 seats × 50% = 40M bookings/day
+- Bookings/sec: 40M / 86400 = 463 bookings/sec
+- Peak (10x): 4.6K bookings/sec
+- Search queries: 10x bookings = 4.6K queries/sec (peak: 46K queries/sec)
+
+STORAGE:
+- Movies: 10K movies × 10 KB = 100 MB
+- Theaters: 10K theaters × 10 KB = 100 MB
+- Shows: 100K screens × 4 shows × 365 days × 1 KB = 146 GB/year
+- Bookings: 40M bookings/day × 1 KB × 365 days = 14.6 TB/year
+- Total: ~15 TB/year
+
+COST:
+- Servers: 50 instances (c5.xlarge) - $7.5K/month
+- Database: 5 instances (r5.2xlarge) - $5K/month
+- Storage: 15 TB - $500/month
+- Total: ~$13K/month
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+HIGH-LEVEL ARCHITECTURE:
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    │  (Web/Mobile)│
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer (ALB)  │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Service 1 │  │ API Service 2 │  │ API Service 3 │
+│ (Stateless)   │  │ (Stateless)   │  │ (Stateless)   │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+
+
+
+================================================================================
+DEEP DIVE 1: SEAT LOCKING & CONCURRENCY CONTROL
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: 1000 users trying to book same seat simultaneously
+
+SCENARIO:
+- Show: Avengers, Theater: PVR, Screen: 1, Seat: A1
+- User 1 selects seat A1 at 10:00:00
+- User 2 selects seat A1 at 10:00:01
+- Both proceed to payment
+- Who gets the seat?
+
+NAIVE APPROACH: Check-then-act (WRONG!)
+```
+function bookSeat(showId, seatId):
+    seat = db.query("SELECT * FROM seats WHERE show_id=? AND seat_id=?", showId, seatId)
+
+    if seat.status == "AVAILABLE":
+        db.update("UPDATE seats SET status='BOOKED' WHERE show_id=? AND seat_id=?", showId, seatId)
+        return "Success"
+
+    return "Seat already booked"
+```
+
+PROBLEM: Race condition!
+- Time 0: User 1 checks → seat available
+- Time 1: User 2 checks → seat available (User 1 hasn't updated yet)
+- Time 2: User 1 updates → seat booked
+- Time 3: User 2 updates → seat booked (DOUBLE BOOKING!)
+
+
+SOLUTION 1: Pessimistic Locking (SELECT FOR UPDATE) ⭐ STANDARD
+```
+function bookSeat(showId, seatId):
+    transaction.begin()
+
+    // Lock row (other transactions wait)
+    seat = db.query("SELECT * FROM seats WHERE show_id=? AND seat_id=? FOR UPDATE", showId, seatId)
+
+    if seat.status == "AVAILABLE":
+        db.update("UPDATE seats SET status='LOCKED', locked_until=now()+10min WHERE show_id=? AND seat_id=?", showId, seatId)
+        transaction.commit()
+        return "Success"
+
+    transaction.rollback()
+    return "Seat already booked"
+```
+
+TRADE-OFF:
+- ✅ Prevents double-booking (guaranteed)
+- ✅ Simple to implement
+- ❌ Slower (locks block other transactions)
+- ❌ Deadlock risk (if locking multiple seats)
+
+
+SOLUTION 2: Optimistic Locking (Version Number)
+```
+function bookSeat(showId, seatId):
+    seat = db.query("SELECT * FROM seats WHERE show_id=? AND seat_id=?", showId, seatId)
+
+    if seat.status != "AVAILABLE":
+        return "Seat already booked"
+
+    // Update only if version matches (atomic)
+    rows_updated = db.update(
+        "UPDATE seats SET status='LOCKED', version=version+1 WHERE show_id=? AND seat_id=? AND version=?",
+        showId, seatId, seat.version
+    )
+
+    if rows_updated == 1:
+        return "Success"
+    else:
+        return "Seat already booked (retry)"
+```
+
+TRADE-OFF:
+- ✅ Faster (no locks)
+- ✅ No deadlocks
+- ❌ Requires retry logic (if version mismatch)
+- ❌ More complex
+
+
+SOLUTION 3: Distributed Lock (Redis)
+```
+function bookSeat(showId, seatId):
+    lock_key = f"seat_lock:{showId}:{seatId}"
+
+    // Try to acquire lock (expires in 10 seconds)
+    if redis.set(lock_key, "locked", NX, EX=10):
+        // Lock acquired
+        seat = db.query("SELECT * FROM seats WHERE show_id=? AND seat_id=?", showId, seatId)
+
+        if seat.status == "AVAILABLE":
+            db.update("UPDATE seats SET status='LOCKED' WHERE show_id=? AND seat_id=?", showId, seatId)
+            redis.delete(lock_key)
+            return "Success"
+
+        redis.delete(lock_key)
+        return "Seat already booked"
+    else:
+        return "Seat locked by another user (retry)"
+```
+
+TRADE-OFF:
+- ✅ Fast (Redis is in-memory)
+- ✅ Works across multiple databases
+- ❌ Requires Redis (additional infrastructure)
+- ❌ Lock expiration can cause issues
+
+
+OUR CHOICE: Pessimistic locking (SELECT FOR UPDATE)
+- Reason: Simplest, most reliable
+- Trade-off: Slightly slower, but acceptable for booking use case
+
+
+SEAT LOCK EXPIRATION:
+- Lock seats for 10 minutes during payment
+- Background job releases expired locks every minute
+```
+function releaseExpiredLocks():
+    db.update("UPDATE seats SET status='AVAILABLE' WHERE status='LOCKED' AND locked_until < now()")
+```
+
+
+================================================================================
+DEEP DIVE 2: INVENTORY MANAGEMENT
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: Track seat availability across 100K screens, 4 shows/day
+
+DATABASE SCHEMA:
+
+```sql
+-- Movies table
+CREATE TABLE movies (
+    movie_id BIGINT PRIMARY KEY,
+    title VARCHAR(255),
+    genre VARCHAR(50),
+    language VARCHAR(50),
+    duration_minutes INT,
+    release_date DATE
+);
+
+-- Theaters table
+CREATE TABLE theaters (
+    theater_id BIGINT PRIMARY KEY,
+    name VARCHAR(255),
+    city VARCHAR(100),
+    latitude DECIMAL(9,6),
+    longitude DECIMAL(9,6)
+);
+
+-- Screens table
+CREATE TABLE screens (
+    screen_id BIGINT PRIMARY KEY,
+    theater_id BIGINT,
+    screen_number INT,
+    total_seats INT,
+    FOREIGN KEY (theater_id) REFERENCES theaters(theater_id)
+);
+
+-- Shows table
+CREATE TABLE shows (
+    show_id BIGINT PRIMARY KEY,
+    movie_id BIGINT,
+    screen_id BIGINT,
+    show_time TIMESTAMP,
+    price_regular DECIMAL(10,2),
+    price_premium DECIMAL(10,2),
+    FOREIGN KEY (movie_id) REFERENCES movies(movie_id),
+    FOREIGN KEY (screen_id) REFERENCES screens(screen_id),
+    INDEX idx_movie_time (movie_id, show_time),
+    INDEX idx_screen_time (screen_id, show_time)
+);
+
+-- Seats table (CRITICAL!)
+CREATE TABLE seats (
+    seat_id BIGINT PRIMARY KEY,
+    show_id BIGINT,
+    seat_number VARCHAR(10),  -- e.g., "A1", "B5"
+    seat_type VARCHAR(20),    -- "REGULAR", "PREMIUM"
+    status VARCHAR(20),       -- "AVAILABLE", "LOCKED", "BOOKED"
+    locked_until TIMESTAMP,
+    version INT DEFAULT 0,    -- For optimistic locking
+    FOREIGN KEY (show_id) REFERENCES shows(show_id),
+    INDEX idx_show_status (show_id, status),
+    UNIQUE (show_id, seat_number)
+);
+
+-- Bookings table
+CREATE TABLE bookings (
+    booking_id BIGINT PRIMARY KEY,
+    user_id BIGINT,
+    show_id BIGINT,
+    seats VARCHAR(255),       -- JSON array: ["A1", "A2"]
+    total_amount DECIMAL(10,2),
+    payment_status VARCHAR(20),  -- "PENDING", "SUCCESS", "FAILED"
+    booking_time TIMESTAMP,
+    FOREIGN KEY (show_id) REFERENCES shows(show_id),
+    INDEX idx_user (user_id),
+    INDEX idx_show (show_id)
+);
+```
+
+
+CHALLENGE 1: How to efficiently check seat availability?
+
+NAIVE APPROACH: Query all seats for show
+```
+SELECT * FROM seats WHERE show_id = ? AND status = 'AVAILABLE'
+```
+Problem: 200 seats × 100K shows = 20M rows (slow!)
+
+OPTIMIZED APPROACH: Cache seat availability in Redis
+```
+// Redis key: show:{show_id}:seats
+// Value: Bitmap (1 = available, 0 = booked)
+// Example: 11111000... (first 5 seats available, next 3 booked)
+
+function getSeatAvailability(showId):
+    bitmap = redis.get(f"show:{showId}:seats")
+    if bitmap:
+        return bitmap  // Cache hit (fast!)
+
+    // Cache miss: Load from database
+    seats = db.query("SELECT seat_number, status FROM seats WHERE show_id=?", showId)
+    bitmap = createBitmap(seats)
+    redis.set(f"show:{showId}:seats", bitmap, EX=3600)  // Cache for 1 hour
+    return bitmap
+```
+
+TRADE-OFF:
+- ✅ Fast (Redis is in-memory)
+- ✅ Compact (200 seats = 25 bytes)
+- ❌ Cache invalidation (must update Redis on booking)
+
+
+CHALLENGE 2: How to handle show creation?
+
+APPROACH: Pre-create all seats when show is created
+```
+function createShow(movieId, screenId, showTime):
+    // Create show
+    showId = db.insert("INSERT INTO shows (movie_id, screen_id, show_time) VALUES (?, ?, ?)", movieId, screenId, showTime)
+
+    // Get screen layout
+    screen = db.query("SELECT total_seats FROM screens WHERE screen_id=?", screenId)
+
+    // Pre-create all seats
+    for seatNumber in generateSeatNumbers(screen.total_seats):
+        db.insert("INSERT INTO seats (show_id, seat_number, status) VALUES (?, ?, 'AVAILABLE')", showId, seatNumber)
+
+    // Initialize Redis bitmap
+    bitmap = createBitmap(all_available=True)
+    redis.set(f"show:{showId}:seats", bitmap)
+```
+
+TRADE-OFF:
+- ✅ Fast seat availability check (no joins)
+- ❌ More storage (200 seats × 100K shows = 20M rows)
+
+
+================================================================================
+DEEP DIVE 3: PAYMENT & IDEMPOTENCY
+================================================================================
+
+📌 CRITICAL FOR INTERVIEWS
+================================================================================
+
+PROBLEM: Handle payment failures gracefully
+
+SCENARIO:
+1. User selects seats, proceeds to payment
+2. Payment gateway charges card
+3. Network error before confirmation received
+4. User retries payment
+5. Card charged twice! (duplicate payment)
+
+SOLUTION: Idempotency Key
+```
+function processPayment(bookingId, amount, idempotencyKey):
+    // Check if payment already processed
+    existing = db.query("SELECT * FROM payments WHERE idempotency_key=?", idempotencyKey)
+    if existing:
+        return existing  // Return existing payment (don't charge again)
+
+    // Process payment
+    paymentResult = paymentGateway.charge(amount, idempotencyKey)
+
+    // Store payment
+    db.insert("INSERT INTO payments (booking_id, amount, status, idempotency_key) VALUES (?, ?, ?, ?)",
+              bookingId, amount, paymentResult.status, idempotencyKey)
+
+    return paymentResult
+```
+
+IDEMPOTENCY KEY GENERATION:
+```
+// Client generates idempotency key (UUID)
+idempotencyKey = UUID.randomUUID()
+
+// Or hash of booking details
+idempotencyKey = hash(bookingId + userId + timestamp)
+```
+
+
+PAYMENT FLOW:
+1. User selects seats → Seats locked (status='LOCKED')
+2. User proceeds to payment → Create booking (payment_status='PENDING')
+3. Payment success → Update booking (payment_status='SUCCESS'), Update seats (status='BOOKED')
+4. Payment failure → Update booking (payment_status='FAILED'), Release seats (status='AVAILABLE')
+
+
+HANDLING PAYMENT TIMEOUT:
+```
+// Background job: Check pending payments
+function checkPendingPayments():
+    pending = db.query("SELECT * FROM bookings WHERE payment_status='PENDING' AND booking_time < now() - 15 minutes")
+
+    for booking in pending:
+        // Check payment status with gateway
+        status = paymentGateway.getStatus(booking.payment_id)
+
+        if status == "SUCCESS":
+            // Payment succeeded (update booking)
+            db.update("UPDATE bookings SET payment_status='SUCCESS' WHERE booking_id=?", booking.booking_id)
+            db.update("UPDATE seats SET status='BOOKED' WHERE show_id=? AND seat_number IN (?)", booking.show_id, booking.seats)
+        else:
+            // Payment failed or timeout (cancel booking)
+            db.update("UPDATE bookings SET payment_status='FAILED' WHERE booking_id=?", booking.booking_id)
+            db.update("UPDATE seats SET status='AVAILABLE' WHERE show_id=? AND seat_number IN (?)", booking.show_id, booking.seats)
+```
+
+
+================================================================================
+DATA FLOWS & TRADE-OFFS
+================================================================================
+
+SEARCH FLOW:
+1. User searches "Avengers" in "San Francisco"
+2. Query: SELECT * FROM movies WHERE title LIKE '%Avengers%'
+3. Query: SELECT * FROM shows WHERE movie_id=? AND theater.city='San Francisco'
+4. Return list of shows with theaters
+
+BOOKING FLOW:
+1. User selects show → Load seat map from Redis
+2. User selects seats → Lock seats (SELECT FOR UPDATE)
+3. User proceeds to payment → Create booking (payment_status='PENDING')
+4. Payment success → Update booking, Update seats (status='BOOKED')
+5. Send confirmation email/SMS
+
+CANCELLATION FLOW:
+1. User cancels booking → Check refund policy
+2. Refund payment (if eligible)
+3. Update booking (status='CANCELLED')
+4. Release seats (status='AVAILABLE')
+5. Update Redis bitmap
+
+
+================================================================================
+MONITORING & COST
+================================================================================
+
+KEY METRICS:
+- Bookings/sec
+- Payment success rate
+- Seat lock expiration rate
+- Cache hit ratio (Redis)
+- Database query latency
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEARCH MOVIES
+```
+GET /api/movies?city=bangalore&date=2024-01-15
+
+Response (200 OK):
+{
+  "movies": [
+    {
+      "movie_id": "movie_123",
+      "title": "Avengers: Endgame",
+      "genre": ["Action", "Sci-Fi"],
+      "duration": 181,
+      "rating": "PG-13",
+      "poster": "https://cdn.bookmyshow.com/movie_123.jpg"
+    },
+    ...
+  ]
+}
+```
+
+2. GET SHOWTIMES
+```
+GET /api/movies/movie_123/showtimes?city=bangalore&date=2024-01-15
+
+Response (200 OK):
+{
+  "showtimes": [
+    {
+      "showtime_id": "show_456",
+      "theater": {
+        "theater_id": "theater_789",
+        "name": "PVR Cinemas",
+        "location": "Koramangala"
+      },
+      "start_time": "2024-01-15T14:00:00Z",
+      "screen": "Screen 1",
+      "available_seats": 85,
+      "total_seats": 100,
+      "price": 250
+    },
+    ...
+  ]
+}
+```
+
+3. GET SEAT MAP
+```
+GET /api/showtimes/show_456/seats
+
+Response (200 OK):
+{
+  "showtime_id": "show_456",
+  "layout": {
+    "rows": ["A", "B", "C", "D", "E"],
+    "seats_per_row": 20
+  },
+  "seats": [
+    {
+      "seat_id": "A1",
+      "row": "A",
+      "number": 1,
+      "status": "available",  // available, locked, booked
+      "price": 250
+    },
+    {
+      "seat_id": "A2",
+      "row": "A",
+      "number": 2,
+      "status": "locked",
+      "locked_until": "2024-01-15T13:55:00Z"
+    },
+    {
+      "seat_id": "A3",
+      "row": "A",
+      "number": 3,
+      "status": "booked"
+    },
+    ...
+  ]
+}
+```
+
+4. LOCK SEATS
+```
+POST /api/seats/lock
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "showtime_id": "show_456",
+  "seat_ids": ["A1", "A2", "A3"]
+}
+
+Response (200 OK):
+{
+  "lock_id": "lock_abc123",
+  "seats": ["A1", "A2", "A3"],
+  "locked_until": "2024-01-15T13:55:00Z",  // 10 minutes from now
+  "total_price": 750
+}
+
+Response (409 Conflict) - Seats already locked/booked:
+{
+  "error": "seats_unavailable",
+  "message": "Some seats are no longer available",
+  "unavailable_seats": ["A2"]
+}
+```
+
+5. BOOK SEATS (Complete Payment)
+```
+POST /api/bookings
+Authorization: Bearer <JWT_TOKEN>
+Content-Type: application/json
+
+Request:
+{
+  "lock_id": "lock_abc123",
+  "payment_method": "credit_card",
+  "payment_token": "tok_abc123"
+}
+
+Response (201 Created):
+{
+  "booking_id": "booking_xyz789",
+  "showtime_id": "show_456",
+  "seats": ["A1", "A2", "A3"],
+  "total_price": 750,
+  "status": "confirmed",
+  "qr_code": "https://cdn.bookmyshow.com/qr/booking_xyz789.png",
+  "created_at": "2024-01-15T13:50:00Z"
+}
+
+Response (400 Bad Request) - Lock expired:
+{
+  "error": "lock_expired",
+  "message": "Seat lock has expired. Please select seats again."
+}
+
+Response (402 Payment Required) - Payment failed:
+{
+  "error": "payment_failed",
+  "message": "Payment processing failed. Please try again."
+}
+```
+
+6. GET BOOKING DETAILS
+```
+GET /api/bookings/booking_xyz789
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "booking_id": "booking_xyz789",
+  "movie": {
+    "title": "Avengers: Endgame",
+    "poster": "https://cdn.bookmyshow.com/movie_123.jpg"
+  },
+  "theater": {
+    "name": "PVR Cinemas",
+    "location": "Koramangala"
+  },
+  "showtime": "2024-01-15T14:00:00Z",
+  "seats": ["A1", "A2", "A3"],
+  "total_price": 750,
+  "qr_code": "https://cdn.bookmyshow.com/qr/booking_xyz789.png"
+}
+```
+
+7. CANCEL BOOKING
+```
+DELETE /api/bookings/booking_xyz789
+Authorization: Bearer <JWT_TOKEN>
+
+Response (200 OK):
+{
+  "booking_id": "booking_xyz789",
+  "refund_amount": 675,  // 90% refund (10% cancellation fee)
+  "status": "cancelled"
+}
+
+Response (400 Bad Request) - Too late to cancel:
+{
+  "error": "cancellation_not_allowed",
+  "message": "Cancellation not allowed within 2 hours of showtime"
+}
+```
+
+================================================================================
+HTTP STATUS CODES
+================================================================================
+
+200 OK              - Successful request
+201 Created         - Booking created
+204 No Content      - Booking cancelled
+400 Bad Request     - Lock expired, invalid request
+401 Unauthorized    - Invalid/missing JWT
+402 Payment Required - Payment failed
+404 Not Found       - Movie/showtime not found
+409 Conflict        - Seats already locked/booked
+423 Locked          - Seats temporarily locked by another user
+
+================================================================================
+SEAT LOCKING MECHANISM
+================================================================================
+
+PESSIMISTIC LOCKING (Database):
+```python
+@app.route("/api/seats/lock", methods=["POST"])
+def lock_seats():
+    data = request.json
+    showtime_id = data["showtime_id"]
+    seat_ids = data["seat_ids"]
+    user_id = current_user.id
+
+    # Start transaction
+    with db.transaction():
+        # Lock seats with SELECT FOR UPDATE
+        seats = db.query("""
+            SELECT seat_id, status
+            FROM seats
+            WHERE showtime_id = ? AND seat_id IN (?)
+            FOR UPDATE
+        """, showtime_id, seat_ids)
+
+        # Check if all seats are available
+        for seat in seats:
+            if seat.status != "available":
+                return {"error": "seats_unavailable"}, 409
+
+        # Lock seats
+        lock_id = generate_id()
+        locked_until = datetime.now() + timedelta(minutes=10)
+
+        db.execute("""
+            UPDATE seats
+            SET status = 'locked',
+                locked_by = ?,
+                locked_until = ?,
+                lock_id = ?
+            WHERE showtime_id = ? AND seat_id IN (?)
+        """, user_id, locked_until, lock_id, showtime_id, seat_ids)
+
+        # Commit transaction
+        db.commit()
+
+    return {
+        "lock_id": lock_id,
+        "locked_until": locked_until.isoformat()
+    }, 200
+```
+
+REDIS-BASED LOCKING (Faster):
+```python
+def lock_seats_redis(showtime_id, seat_ids, user_id):
+    lock_id = generate_id()
+    locked_until = time.time() + 600  # 10 minutes
+
+    # Use Redis pipeline for atomicity
+    pipe = redis.pipeline()
+
+    for seat_id in seat_ids:
+        key = f"seat:{showtime_id}:{seat_id}"
+
+        # Try to set lock (NX = only if not exists)
+        pipe.set(key, lock_id, ex=600, nx=True)
+
+    results = pipe.execute()
+
+    # Check if all seats were locked
+    if not all(results):
+        # Some seats already locked, rollback
+        for i, seat_id in enumerate(seat_ids):
+            if results[i]:
+                redis.delete(f"seat:{showtime_id}:{seat_id}")
+
+        return None, 409
+
+    return lock_id, 200
+```
+
+LOCK EXPIRATION (Cron Job):
+```python
+# Run every minute
+def expire_locks():
+    # Database approach
+    db.execute("""
+        UPDATE seats
+        SET status = 'available',
+            locked_by = NULL,
+            locked_until = NULL,
+            lock_id = NULL
+        WHERE status = 'locked' AND locked_until < NOW()
+    """)
+
+    # Redis approach (automatic with TTL)
+    # No action needed, Redis expires keys automatically
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What API endpoints?
+A: GET /api/movies, GET /api/showtimes, GET /api/seats, POST /api/seats/lock,
+   POST /api/bookings, DELETE /api/bookings/:id
+
+Q2: How do you prevent double booking?
+A: Pessimistic locking - SELECT FOR UPDATE in transaction, or Redis SETNX
+
+Q3: What happens if user doesn't complete payment?
+A: Seat lock expires after 10 minutes, seats become available again
+
+Q4: What status code for seat conflict?
+A: 409 Conflict (seats already locked/booked)
+
+Q5: How do you handle high concurrency?
+A: Database row-level locking, Redis for faster locks, queue for payment processing
+
+Q6: What if payment fails?
+A: Return 402 Payment Required, release seat locks, allow retry
+
+Q7: How do you handle lock expiration?
+A: Cron job every minute to expire locks, or Redis TTL (automatic)
+
+Q8: What's the cancellation policy?
+A: Allow cancellation up to 2 hours before showtime, 10% cancellation fee
+
+COST: ~$13K/month for 40M bookings/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+

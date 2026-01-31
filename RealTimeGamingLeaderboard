@@ -1,0 +1,369 @@
+
+FUNCTIONAL REQUIREMENTS
+========================
+1. Real-time score updates with 5 second latency
+2. Sort leaderboard based on scores (descending order)
+3. Search for a player's standing/rank in leaderboard
+4. Display username, game name, score, and rank
+5. Support both global leaderboard and per-game leaderboards
+6. Support time-based leaderboards: daily, weekly, monthly, all-time
+7. Return top N players (configurable, e.g., top 100)
+8. Maintain historical leaderboard snapshots for analysis
+
+
+NON-FUNCTIONAL REQUIREMENTS
+===========================
+1. Availability: 99.99% uptime (four nines) with multi-region deployment
+2. Consistency: Eventual consistency acceptable (users in different regions may see
+   slightly different leaderboard values temporarily, but will converge within 5 seconds)
+3. Durability: 99.999% data durability, retain historical data for 1 year minimum
+4. Latency:
+   - Read latency: <100ms (p99) for leaderboard queries
+   - Write latency: <500ms for score updates
+   - Leaderboard refresh: 5 seconds maximum staleness
+5. Partition Tolerance: System continues operating during network partitions (AP system)
+6. Scalability: Support 500M daily active users with linear horizontal scaling
+
+CAPACITY ESTIMATION
+===================
+
+Assumptions:
+- 500M daily active users (DAU)
+- Each user plays 2 hours/day
+- Score updates sent every 5 seconds during gameplay
+- Each user checks leaderboard 5 times/day
+- 100 games in the system
+- Top 20K users stored per leaderboard
+- 1KB per leaderboard entry (userId, username, score, timestamp, metadata)
+
+Traffic Estimation:
+-------------------
+WRITES (Score Updates):
+- Updates per user per day: (2 hours × 3600 sec) / 5 sec = 1,440 updates/day
+- Total writes per day: 500M users × 1,440 = 720 billion writes/day
+- Writes per second: 720B / 86,400 = 8.3 million writes/sec
+- Peak writes (3x average): ~25 million writes/sec
+
+READS (Leaderboard Views):
+- Total reads per day: 500M users × 5 views = 2.5 billion reads/day
+- Reads per second: 2.5B / 86,400 = 29,000 reads/sec
+- Peak reads (3x average): ~87,000 reads/sec
+
+Write:Read Ratio: 286:1 (extremely write-heavy system)
+
+Storage Estimation:
+-------------------
+Per-Game Leaderboards (1 year retention):
+- Daily leaderboards: 100 games × 365 days × 20K users × 1KB = 730 GB
+- Weekly leaderboards: 100 games × 52 weeks × 20K users × 1KB = 104 GB
+- Monthly leaderboards: 100 games × 12 months × 20K users × 1KB = 24 GB
+- All-time leaderboards: 100 games × 1 × 20K users × 1KB = 2 GB
+
+Global Leaderboards (1 year retention):
+- Daily: 365 days × 20K users × 1KB = 7.3 GB
+- Weekly: 52 weeks × 20K users × 1KB = 1 GB
+- Monthly: 12 months × 20K users × 1KB = 0.24 GB
+- All-time: 1 × 20K users × 1KB = 20 MB
+
+Total Storage: ~870 GB ≈ 1 TB/year (with overhead: ~1.5 TB)
+
+Bandwidth Estimation:
+---------------------
+- Write bandwidth: 8.3M writes/sec × 1KB = 8.3 GB/sec
+- Read bandwidth: 29K reads/sec × 20KB (top 100 players) = 580 MB/sec
+- Total: ~9 GB/sec
+
+
+HIGH-LEVEL DESIGN
+=================
+
+System Components:
+------------------
+1. Game Service (existing) - Sends score update events
+2. Message Queue (Kafka) - Event streaming, partitioned by gameId
+3. Leaderboard Service - Processes score updates and serves queries
+4. Redis Cluster - Real-time leaderboard storage (Sorted Sets)
+5. Cassandra/DynamoDB - Persistent score storage, sharded by gameId
+6. Batch Processing Service - Aggregates global/historical leaderboards
+7. API Gateway + Load Balancer - Routes user requests
+8. CDN - Caches top leaderboards for read optimization
+
+Architecture Diagram (Enhanced):
+---------------------------------
+                                    ┌─────────────────┐
+                                    │  Game Service   │
+                                    │   (Existing)    │
+                                    └────────┬────────┘
+                                             │ Score events every 5s
+                                             ▼
+                                    ┌─────────────────┐
+                                    │  Kafka Cluster  │
+                                    │ (partitioned by │
+                                    │    gameId)      │
+                                    └────────┬────────┘
+                                             │
+                                             ▼
+                            ┌────────────────────────────────┐
+                            │   Leaderboard Service Cluster  │
+                            │   (Consumes Kafka events)      │
+                            └───────┬──────────────┬─────────┘
+                                    │              │
+                    ┌───────────────┘              └──────────────┐
+                    ▼                                             ▼
+        ┌───────────────────────┐                   ┌────────────────────┐
+        │   Redis Cluster       │                   │  Cassandra/DynamoDB│
+        │   (Sorted Sets)       │                   │  (Score History)   │
+        │   Sharded by gameId   │                   │  Sharded by gameId │
+        │   - Per-game boards   │                   │  - Raw scores      │
+        │   - Daily boards      │                   │  - Audit trail     │
+        └───────────┬───────────┘                   └────────────────────┘
+                    │
+                    │ Read queries
+                    ▼
+        ┌───────────────────────┐
+        │   API Gateway +       │
+        │   Load Balancer       │
+        └───────────┬───────────┘
+                    │
+                    ▼
+        ┌───────────────────────┐
+        │   CDN (Optional)      │
+        │   Cache top boards    │
+        └───────────────────────┘
+                    │
+                    ▼
+              ┌─────────┐
+              │  Users  │
+              └─────────┘
+
+        ┌────────────────────────────────────────────────┐
+        │  Batch Processing Service (Separate Pipeline)  │
+        │  - Runs hourly                                 │
+        │  - Aggregates global leaderboards              │
+        │  - Computes weekly/monthly/all-time boards     │
+        │  - Stores snapshots in S3/Cold storage         │
+        └────────────────────────────────────────────────┘
+
+
+DETAILED DATA FLOW DIAGRAM:
+----------------------------
+
+WRITE PATH (Score Update):
+--------------------------
+Game Service → Kafka (partition by gameId) → Leaderboard Service
+                                                      ↓
+                                    ┌─────────────────┴─────────────────┐
+                                    ▼                                   ▼
+                          Redis Sorted Set                    Cassandra/DynamoDB
+                          (Real-time board)                   (Persistent storage)
+                          ZADD game:123:daily                 INSERT score record
+                          score userId                        (gameId, userId, score)
+
+
+READ PATH (View Leaderboard):
+------------------------------
+User → API Gateway → Load Balancer → Leaderboard Service
+                                              ↓
+                                      Check CDN Cache
+                                              ↓ (cache miss)
+                                      Redis Sorted Set
+                                      ZREVRANGE (top 100)
+                                              ↓
+                                      Enrich with user data
+                                              ↓
+                                      Cache in CDN (TTL: 5s)
+                                              ↓
+                                      Return to user
+
+
+BATCH AGGREGATION FLOW (Hourly):
+---------------------------------
+Scheduler → Batch Service → Read all Redis game boards
+                                    ↓
+                            Merge & sort globally
+                                    ↓
+                            Write to Redis (global board)
+                                    ↓
+                            Snapshot to S3 (historical)
+
+
+WRITE PATH (Score Update Flow):
+--------------------------------
+1. Game Service sends score update event to Kafka
+   Event: {userId, gameId, score, timestamp}
+
+2. Kafka partitions events by gameId for parallel processing
+
+3. Leaderboard Service consumes events from Kafka:
+   - Multiple consumer instances for horizontal scaling
+   - Each instance handles specific gameId partitions
+
+4. For each score update, Leaderboard Service:
+   a) Writes to Cassandra/DynamoDB (persistent storage):
+      - Table: UserGameScores
+      - Partition key: gameId
+      - Sort key: userId
+      - Stores: score, timestamp, metadata
+      - Purpose: Audit trail, historical analysis
+
+   b) Updates Redis Sorted Set (real-time leaderboard):
+      - Key pattern: "leaderboard:{gameId}:{timeframe}"
+        Examples:
+        - "leaderboard:game123:daily:2026-01-29"
+        - "leaderboard:game123:alltime"
+      - Command: ZADD leaderboard:game123:daily:2026-01-29 {score} {userId}
+      - Redis automatically maintains sorted order by score
+      - TTL set based on timeframe (daily: 2 days, weekly: 2 weeks, etc.)
+
+5. Write completes in <500ms
+
+
+READ PATH (View Leaderboard Flow):
+-----------------------------------
+1. User requests leaderboard via mobile/web app
+   Request: GET /leaderboard/{gameId}?type=daily&limit=100
+
+2. API Gateway routes request to Leaderboard Service (via Load Balancer)
+
+3. Leaderboard Service queries Redis:
+   a) For top N players:
+      - Command: ZREVRANGE leaderboard:game123:daily:2026-01-29 0 99 WITHSCORES
+      - Returns top 100 players with scores in descending order
+      - Time complexity: O(log(N) + M) where M = 100
+
+   b) For specific player's rank:
+      - Command: ZREVRANK leaderboard:game123:daily:2026-01-29 {userId}
+      - Returns player's rank (0-indexed)
+      - Time complexity: O(log(N))
+
+   c) For player's score:
+      - Command: ZSCORE leaderboard:game123:daily:2026-01-29 {userId}
+      - Returns player's score
+      - Time complexity: O(1)
+
+4. Enrich data with user details (username, avatar):
+   - Fetch from User Service cache or database
+   - Can be done in parallel for all userIds
+
+5. Return response to user in <100ms
+
+6. Optional: CDN caches top 100 leaderboards for popular games
+   - Cache TTL: 5 seconds (matches real-time requirement)
+   - Reduces load on Leaderboard Service
+
+
+GLOBAL & HISTORICAL LEADERBOARDS:
+----------------------------------
+Separate Batch Processing Service (runs hourly):
+
+1. Aggregation Job:
+   - Reads from all per-game Redis Sorted Sets
+   - Merges scores across all games for global leaderboard
+   - Uses MapReduce pattern:
+     * Map: Extract scores from each game
+     * Reduce: Aggregate and sort globally
+
+2. Computes:
+   - Global daily leaderboard (top 20K players across all games)
+   - Global weekly leaderboard
+   - Global monthly leaderboard
+   - Global all-time leaderboard
+
+3. Stores results:
+   - Hot data: Redis (for fast queries)
+   - Cold data: S3/DynamoDB (for historical snapshots)
+   - Snapshot format: Parquet/JSON with timestamp
+
+4. Historical snapshots:
+   - Daily snapshots stored for 1 year
+   - Used for analytics, trend analysis, player statistics
+
+
+DATA SHARDING STRATEGY:
+------------------------
+Redis Cluster:
+- Shard key: gameId + timeframe
+- Each shard handles specific games
+- Example:
+  - Shard 1: games 1-100
+  - Shard 2: games 101-200
+- Allows horizontal scaling to handle 8.3M writes/sec
+
+Cassandra/DynamoDB:
+- Partition key: gameId
+- Sort key: userId
+- Enables efficient queries per game
+- Distributes write load across partitions
+
+
+HANDLING SCALE (8.3M writes/sec):
+----------------------------------
+1. Kafka:
+   - 100+ partitions (by gameId)
+   - Allows parallel consumption
+
+2. Leaderboard Service:
+   - 100+ instances (auto-scaling)
+   - Each instance consumes from specific partitions
+
+3. Redis Cluster:
+   - 50+ master nodes
+   - Each handles ~166K writes/sec
+   - Replication for high availability
+
+4. Cassandra/DynamoDB:
+   - Distributed writes across partitions
+   - Auto-scaling based on throughput
+
+
+CONSISTENCY & AVAILABILITY:
+----------------------------
+- Redis replication: Master-Slave with async replication
+- If master fails, slave promoted (brief inconsistency acceptable)
+- Multi-region deployment:
+  - Each region has own Redis + Cassandra cluster
+  - Cross-region replication for disaster recovery
+  - Users routed to nearest region (low latency)
+- Eventual consistency: Updates propagate within 5 seconds across regions
+
+EDGE CASES & OPTIMIZATIONS:
+----------------------------
+1. Tie-breaking: If scores are equal, rank by timestamp (earlier = higher rank)
+2. Inactive players: TTL on Redis keys removes old leaderboards automatically
+3. Cache warming: Pre-populate CDN with top leaderboards during low traffic
+4. Rate limiting: Prevent abuse (max 10 leaderboard requests/min per user)
+5. Monitoring: Track Redis memory, Kafka lag, API latency
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. UPDATE SCORE
+POST /api/leaderboard/score
+{"user_id": "user_123", "score": 1500, "game_id": "game_456"}
+Response (200): {"rank": 42, "score": 1500}
+
+2. GET LEADERBOARD
+GET /api/leaderboard?game_id=game_456&limit=100
+Response (200): {"leaderboard": [{"rank": 1, "user_id": "user_789", "score": 5000}, ...]}
+
+3. GET USER RANK
+GET /api/leaderboard/rank?user_id=user_123&game_id=game_456
+Response (200): {"rank": 42, "score": 1500, "total_players": 10000}
+
+HTTP STATUS CODES:
+200 OK, 400 Bad Request, 404 Not Found
+
+INTERVIEW Q&A:
+Q: How do you implement leaderboard?
+A: Redis Sorted Set (ZADD for update, ZREVRANGE for top N, ZRANK for user rank)
+
+Q: How do you handle millions of players?
+A: Shard by game_id, cache top 100 in CDN
+
+Q: What API endpoints?
+A: POST /api/leaderboard/score, GET /api/leaderboard, GET /api/leaderboard/rank
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

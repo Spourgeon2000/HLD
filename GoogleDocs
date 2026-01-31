@@ -1,0 +1,836 @@
+================================================================================
+GOOGLE DOCS (REAL-TIME COLLABORATION) - HIGH LEVEL DESIGN
+================================================================================
+🔴 LEVEL 4 - GOOGLE/UBER HARD (OT/CRDT, Conflict Resolution, Real-time Sync)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (15 key points)
+4-6 min   | Non-Functional Requirements (8 key points)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | CRDT/OT Deep Dive (Conflict Resolution)
+35-40 min | Database Schema & WebSocket Design
+40-50 min | Data Flows (Real-time Editing, Offline Sync)
+50-60 min | Deep Dives (Scalability, Consistency, Trade-offs)
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 45 seconds)
+================================================================================
+
+1. DOCUMENT MANAGEMENT
+   - Create, read, update, delete documents
+   - View list of documents created by user
+   - Search documents by name/content
+
+2. REAL-TIME COLLABORATION ⭐ CORE
+   - Multiple users edit same document simultaneously
+   - See other users' cursors and selections in real-time
+   - See who is viewing/editing the document (presence)
+   - Changes appear instantly (<100ms latency)
+
+3. CONFLICT RESOLUTION
+   - Use CRDT (Conflict-free Replicated Data Types) for automatic conflict resolution
+   - No manual conflict resolution needed
+   - Eventual consistency - all users converge to same state
+
+4. OFFLINE EDITING
+   - Users can edit offline
+   - Changes sync when back online
+   - Automatic merge of offline changes
+
+5. VERSIONING
+   - Auto-save every 30 seconds
+   - View document history (last 30 days)
+   - Restore previous versions
+
+6. PERMISSIONS & SHARING
+   - Owner, Editor, Viewer roles
+   - Share document via link or email
+   - Permission checks on every operation
+
+7. NOTIFICATIONS
+   - Notify when someone edits your document
+   - Notify when someone shares document with you
+
+8. EXPORT
+   - Export to PDF, TXT, DOCX formats
+
+9. UNDO/REDO
+   - Support undo/redo operations
+   - Works with CRDT transformations
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. AVAILABILITY: 99.99% uptime
+2. LATENCY: Real-time sync <100ms, Document load <2s, Search <500ms
+3. THROUGHPUT: 100M DAU, 3M operations/sec (write-heavy)
+4. SCALABILITY: Support 1B users, 10B documents
+5. CONSISTENCY: Eventual consistency (CRDT guarantees convergence)
+6. DURABILITY: 99.99% for documents and versions
+7. SECURITY: Role-based access control, encryption at rest/transit
+8. PARTITION TOLERANCE: System works across network partitions
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 100M daily active users (DAU)
+- 1B total users
+- Each user edits 2 documents/day
+- Each user adds 1500 characters/day per document
+- Each user views 3 documents/day
+
+TRAFFIC:
+- Write operations: 100M × 2 docs × 1500 chars = 300B operations/day
+- Operations/sec: 300B / 86400 = 3.5M ops/sec
+- Read operations: 100M × 3 = 300M reads/day = 3.5K reads/sec
+- Peak (3x): 10.5M write ops/sec, 10.5K reads/sec
+- **This is a WRITE-HEAVY system**
+
+BANDWIDTH:
+- Incoming (writes): 3.5M ops/sec × 1KB = 3.5 GB/sec = 28 Gbps
+- Outgoing (reads): 3.5K reads/sec × 100KB = 350 MB/sec = 2.8 Gbps
+- Peak: 84 Gbps incoming, 8.4 Gbps outgoing
+
+STORAGE:
+- Total users: 1B
+- Documents per user: 10
+- Total documents: 10B
+- Versions per document: 50 (average)
+- Total versions: 500B
+- Size per document: 100KB (average)
+- Total storage: 500B × 100KB = 50 PB
+- With replication (3x): 150 PB
+
+METADATA STORAGE:
+- Document metadata: 10B documents × 1KB = 10 TB
+- With indexes: ~30 TB
+
+DATABASE:
+- Need partitioning/sharding across multiple nodes
+- Each node: ~10 TB capacity
+- Total nodes: 15,000+ nodes for data storage
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+                    ┌──────────────┐              ┌──────────────┐
+                    │  Web Client  │              │ Mobile App   │
+                    │  (CRDT lib)  │              │  (CRDT lib)  │
+                    └──────┬───────┘              └──────┬───────┘
+                           │                             │
+                           └──────────┬──────────────────┘
+                                      ▼
+                         ┌────────────────────────┐
+                         │   Load Balancer (ALB)  │
+                         └────────────┬───────────┘
+                                      │
+        ┌─────────────────────────────┼─────────────────────────────┐
+        │                             │                             │
+        ▼                             ▼                             ▼
+┌───────────────┐           ┌───────────────┐           ┌───────────────┐
+│ API Gateway   │           │  WebSocket    │           │  Document     │
+│ (Auth, Rate   │           │  Gateway      │           │  Service      │
+│  Limiting)    │           │  (Real-time)  │           │  (CRUD)       │
+└───────┬───────┘           └───────┬───────┘           └───────┬───────┘
+        │                           │                           │
+        │                           ▼                           │
+        │                   ┌───────────────┐                   │
+        │                   │ Collaboration │                   │
+        │                   │   Service     │                   │
+        │                   │  (CRDT Ops)   │                   │
+        │                   └───────┬───────┘                   │
+        │                           │                           │
+        │                           ▼                           │
+        │                   ┌───────────────┐                   │
+        │                   │     Kafka     │                   │
+        │                   │ (operations)  │                   │
+        │                   └───────┬───────┘                   │
+        │                           │                           │
+        │                           ▼                           │
+        │                   ┌───────────────┐                   │
+        │                   │  Operation    │                   │
+        │                   │  Processor    │                   │
+        │                   └───────┬───────┘                   │
+        │                           │                           │
+        │                           ▼                           │
+        │                   ┌───────────────┐                   │
+        │                   │ Redis Pub/Sub │                   │
+        │                   │ (fan-out)     │                   │
+        │                   └───────┬───────┘                   │
+        │                           │                           │
+        └───────────────────────────┼───────────────────────────┘
+                                    │
+        ┌───────────────────────────┼───────────────────────────┐
+        │                           │                           │
+        ▼                           ▼                           ▼
+┌───────────────┐           ┌───────────────┐           ┌───────────────┐
+│ DocumentDB    │           │  VersionDB    │           │ PermissionDB  │
+│ (PostgreSQL)  │           │  (S3)         │           │ (PostgreSQL)  │
+└───────────────┘           └───────────────┘           └───────────────┘
+
+
+          ┌──────────────────────────────────────────┐
+          │  Supporting Services                     │
+          ├──────────────────────────────────────────┤
+          │  • User Service (UserDB - PostgreSQL)    │
+          │  • Permission Service (RBAC)             │
+          │  • Search Service (Elasticsearch)        │
+          │  • Notification Service (Kafka)          │
+          │  • Export Service (PDF/DOCX generation)  │
+          │  • Version Service (Snapshot + Diffs)    │
+          │  • Presence Service (Redis)              │
+          └──────────────────────────────────────────┘
+
+
+================================================================================
+CORE SERVICES
+================================================================================
+
+1. User Service
+   - User management (login, signup, profile)
+   - Connects to: Users DB (PostgreSQL)
+
+2. Document Service
+   - CRUD operations (create, delete, list documents)
+   - Document metadata management
+   - Connects to: Document Metadata DB (PostgreSQL)
+
+3. Permission Service
+   - Check user permissions (read/write access)
+   - Update permissions when sharing
+   - Connects to: DocPermission DB (PostgreSQL)
+   - Schema: (docId, userId, permission)
+
+4. Real-Time Collaboration Service ⭐ (MOST CRITICAL!)
+   - WebSocket server for live editing
+   - Maintains active connections for all editors
+   - Receives operations from clients
+   - Applies CRDT transformations
+   - Broadcasts operations to all collaborators via Pub/Sub
+   - Tracks presence (who's viewing/typing and cursor positions)
+   - Auto-save every 30 seconds to Document Storage
+   - Connects to: Redis (presence), Pub/Sub, Document Storage
+
+5. Version Service
+   - Create and retrieve document versions
+   - Reconstruct documents from snapshots + diffs
+   - Versioning strategy:
+     * Auto-save creates version every 30 seconds
+     * Store as diff from previous version
+     * Every 10th version: store full snapshot
+     * Keep versions for 30 days
+   - Connects to: Version Storage (S3)
+
+6. Search Service
+   - Search documents by name/content
+   - Full-text search capabilities
+   - Connects to: Elasticsearch (indexed from Document Metadata)
+
+7. Notification Service
+   - Send notifications when someone edits/shares document
+   - Email and in-app notifications
+   - Consumes from: Kafka
+   - Connects to: Notification DB, Email service
+
+8. Export Service
+   - Export documents to PDF/text formats
+   - Async job processing
+   - Connects to: Document Storage, S3 (for exported files)
+
+STORAGE LAYER:
+
+1. Users DB (PostgreSQL)
+   - User profiles, authentication info
+
+2. Document Metadata DB (PostgreSQL)
+   - Schema: docId, name, ownerId, createdAt, updatedAt, size
+   - Indexed for fast search
+
+3. DocPermission DB (PostgreSQL)
+   - Schema: docId, userId, permission (read/write/owner)
+   - Indexed on (docId, userId) for fast permission checks
+
+4. Document Storage (PostgreSQL + S3)
+   - Active documents (edited in last 7 days): PostgreSQL (fast access)
+   - Inactive/archived documents: S3 (cheap storage)
+   - Auto-archival job moves old docs to S3
+
+5. Version Storage (S3)
+   - Versions stored as diffs (deltas)
+   - Every 10th version: full snapshot
+   - Path: s3://versions/{docId}/{versionId}
+
+6. Cache Layer (Redis)
+   - Hot documents (20% most accessed)
+   - User sessions
+   - Presence information (who's editing which doc)
+   - TTL: 1 hour for docs, 24 hours for sessions
+
+7. Message Queue (Kafka)
+   - Topics:
+     * real-time-operations (for broadcasting CRDT operations)
+     * notifications (for async notifications)
+     * audit-logs (for compliance)
+     * analytics (for metrics)
+   - Partitioned by docId for ordering and scalability
+   - Consumer groups for WebSocket servers to subscribe
+
+DATA FLOWS:
+
+REAL-TIME EDITING FLOW (Using Kafka):
+1. User types character in browser
+2. Client CRDT: Generate operation {type: "insert", char: "A", position: {...}}
+3. Send operation via WebSocket to Real-Time Collaboration Service
+4. Real-Time Service:
+   - Validate permission (check Permission Service)
+   - Apply CRDT operation to in-memory document state
+   - Publish operation to Kafka topic: "real-time-operations"
+   - Partition key: docId (ensures all ops for same doc go to same partition)
+5. Kafka stores operation and broadcasts to all consumer groups
+6. All WebSocket servers are consumers in same consumer group
+   - Each server subscribes to specific partitions
+   - Kafka ensures each partition is consumed by only ONE server (no duplicates!)
+   - Server consuming partition for docId receives the operation
+7. WebSocket server broadcasts operation to all its local clients editing this document
+8. Clients receive operation and apply to local CRDT state
+9. UI updates in real-time (<100ms total latency)
+10. Auto-save: Every 30 seconds, persist to Document Storage
+
+HOW WEBSOCKET SERVERS SUBSCRIBE TO KAFKA:
+- Each WebSocket server is a Kafka consumer
+- Consumer group: "websocket-servers"
+- Topic: "real-time-operations" (partitioned by docId)
+- Each server subscribes to multiple partitions
+- Kafka automatically assigns partitions to servers (rebalancing)
+- When operation published to partition X, only the server assigned to partition X receives it
+- That server then broadcasts to all WebSocket clients connected to it for that docId
+
+Example:
+  - Document 123 hashes to Partition 5
+  - WebSocket Server A is assigned Partitions 1-10
+  - WebSocket Server B is assigned Partitions 11-20
+  - User on Server A edits doc 123 → publishes to Partition 5
+  - Kafka delivers to Server A (owns Partition 5)
+  - Server A broadcasts to all local clients editing doc 123
+  - But wait! User on Server B is also editing doc 123!
+
+PROBLEM WITH KAFKA APPROACH:
+  Users editing same document might be connected to different WebSocket servers!
+
+SOLUTION - HYBRID APPROACH:
+  1. Use Kafka for durability and ordering (partition by docId)
+  2. Use Redis Pub/Sub for fan-out to all WebSocket servers
+
+  Flow:
+  - User edits → WS Server → Kafka (partition by docId)
+  - Dedicated "Operation Processor" service consumes from Kafka
+  - Operation Processor publishes to Redis Pub/Sub channel: doc:{docId}
+  - ALL WebSocket servers subscribe to Redis channel for active documents
+  - All servers receive operation and broadcast to their local clients
+
+  Benefits:
+  ✅ Kafka: Durability, ordering, replay capability, audit log
+  ✅ Redis Pub/Sub: Fast fan-out to all servers (<10ms)
+  ✅ Best of both worlds!
+
+DOCUMENT LOAD FLOW:
+1. User opens document
+2. API Gateway → Document Service
+3. Check cache (Redis) for document
+4. If cache miss:
+   - Check PostgreSQL (active docs)
+   - If not found, load from S3 (archived docs)
+   - Store in cache
+5. Return document to client
+6. Client establishes WebSocket connection to Real-Time Service
+7. Real-Time Service adds user to presence list
+8. Broadcast presence update to all collaborators
+
+VERSION RETRIEVAL FLOW:
+1. User requests version 47
+2. Version Service:
+   - Find nearest snapshot (version 40 - every 10th)
+   - Load snapshot from S3
+   - Load diffs for versions 41-47 from S3
+   - Apply diffs sequentially to reconstruct version 47
+3. Return reconstructed document to user
+
+SHARING FLOW:
+1. User clicks "Share" and enters email + permission (read/write)
+2. Document Service:
+   - Validate user is owner
+   - Update DocPermission DB (add new userId with permission)
+3. Publish event to Kafka (topic: notifications)
+4. Notification Service consumes event
+5. Send email/in-app notification to recipient
+6. Recipient can now access document based on permission
+
+OFFLINE SYNC FLOW:
+1. User edits document offline
+2. Client CRDT: Store all operations locally (IndexedDB)
+3. User comes back online
+4. Client sends all buffered operations to Real-Time Service
+5. Real-Time Service:
+   - CRDT automatically merges operations (conflict-free!)
+   - No manual conflict resolution needed
+   - Broadcast merged state to all online collaborators
+6. All users converge to same document state
+
+SEARCH FLOW:
+1. User searches for "project plan"
+2. API Gateway → Search Service
+3. Search Service queries Elasticsearch
+4. Returns matching documents (filtered by user's permissions)
+5. Display results to user
+
+EXPORT FLOW:
+1. User clicks "Export as PDF"
+2. API Gateway → Export Service
+3. Export Service:
+   - Load document from storage
+   - Convert to PDF format (using library like Puppeteer)
+   - Upload PDF to S3
+   - Return download link
+4. User downloads PDF
+
+================================================================================
+CRDT vs OT - CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+📌 WHY CRDT OVER OT?
+================================================================================
+
+DECISION: Use CRDT (Conflict-free Replicated Data Types)
+
+REASONS:
+1. **Offline editing is a key requirement**
+   - CRDT works without central server
+   - Users can edit offline and sync later
+   - Automatic conflict resolution
+
+2. **Network partitions**
+   - CRDT guarantees eventual consistency
+   - No coordination needed during partition
+   - All replicas converge to same state
+
+3. **Simpler to implement correctly**
+   - OT requires complex transformation functions
+   - OT needs central server for ordering
+   - CRDT is mathematically proven to converge
+
+4. **Better for distributed systems**
+   - No single point of failure
+   - Can have multiple active servers
+   - Scales horizontally
+
+TRADE-OFFS:
+- ❌ Higher memory overhead (each character has metadata)
+- ❌ Larger document size (CRDT metadata)
+- ✅ But acceptable for our scale (100KB avg document)
+
+
+================================================================================
+CRDT IMPLEMENTATION DETAILS
+================================================================================
+
+ALGORITHM: YATA (Yet Another Transformation Approach) or Automerge
+
+DATA STRUCTURE:
+Each character in document has:
+- Unique ID (timestamp + user_id + counter)
+- Character value
+- Position (relative to other characters)
+- Tombstone flag (for deletions)
+
+EXAMPLE:
+User A types "Hello"
+- H: {id: "1_A_0", char: "H", pos: 0}
+- e: {id: "1_A_1", char: "e", pos: 1}
+- l: {id: "1_A_2", char: "l", pos: 2}
+- l: {id: "1_A_3", char: "l", pos: 3}
+- o: {id: "1_A_4", char: "o", pos: 4}
+
+User B (offline) inserts "i" between "H" and "e":
+- i: {id: "2_B_0", char: "i", pos: after "1_A_0"}
+
+When B comes online:
+- CRDT merges: "Hiello"
+- No conflict! Both users see same result
+
+OPERATIONS:
+1. INSERT(char, position, id)
+2. DELETE(id) - sets tombstone flag
+3. UNDO - reverses last operation
+
+CONFLICT RESOLUTION:
+- Concurrent inserts at same position: Use ID ordering
+- Example: User A inserts "x", User B inserts "y" at same position
+  - If A's ID < B's ID: Result is "xy"
+  - Deterministic ordering ensures consistency
+
+
+================================================================================
+WHY NOT OPERATIONAL TRANSFORMATION (OT)?
+================================================================================
+
+OT CHALLENGES:
+1. **Requires central server**
+   - All operations must go through server
+   - Server transforms operations
+   - Single point of failure
+
+2. **Complex transformation functions**
+   - Must handle all operation combinations
+   - Easy to get wrong (bugs in Google Wave)
+   - Hard to prove correctness
+
+3. **Doesn't work offline**
+   - Needs server for transformation
+   - Can't merge offline edits easily
+
+4. **Ordering dependency**
+   - Operations must be applied in order
+   - Requires consensus protocol (Paxos/Raft)
+   - Higher latency
+
+WHEN TO USE OT:
+- When you have strong central server
+- When offline editing is not required
+- When you need smaller document size
+- Example: Google Docs actually uses OT (but has complex infrastructure)
+
+OUR CHOICE: CRDT
+- Better for our requirements (offline editing, network partitions)
+- Simpler to implement correctly
+- No single point of failure
+
+ARCHITECTURE DIAGRAM (Hybrid Kafka + Redis):
+
+[Client] --WebSocket--> [Load Balancer] --> [WebSocket Server 1]
+                                         --> [WebSocket Server 2]
+                                         --> [WebSocket Server N]
+                                                      |
+                                                      v
+                                            [Kafka: real-time-ops]
+                                            (partitioned by docId)
+                                                      |
+                                                      v
+                                          [Operation Processor Service]
+                                                      |
+                                                      v
+                                            [Redis Pub/Sub: doc:{docId}]
+                                                      |
+                        +-----------------------------+-----------------------------+
+                        |                             |                             |
+                        v                             v                             v
+                [WS Server 1]                  [WS Server 2]                 [WS Server N]
+                (subscribes)                   (subscribes)                  (subscribes)
+                        |                             |                             |
+                        v                             v                             v
+                [Broadcast to                 [Broadcast to                 [Broadcast to
+                 local clients]                local clients]                local clients]
+
+================================================================================
+SCALABILITY & PERFORMANCE OPTIMIZATION
+================================================================================
+
+1. WEBSOCKET SERVERS
+   - Horizontal scaling: 1000+ servers
+   - Each server: 10K concurrent connections
+   - Total capacity: 10M concurrent users
+   - Sticky sessions: User always connects to same server (for session continuity)
+   - Auto-scaling: Based on connection count
+
+2. KAFKA PARTITIONING
+   - Topic: real-time-operations
+   - Partitions: 1000 (for 10M ops/sec)
+   - Partition key: docId (ensures ordering per document)
+   - Replication factor: 3 (durability)
+   - Retention: 7 days (for replay/recovery)
+
+3. OPERATION PROCESSOR
+   - Multiple instances: 100+
+   - Each processes subset of Kafka partitions
+   - Stateless (can scale horizontally)
+   - Auto-scaling: Based on Kafka consumer lag
+
+4. REDIS PUB/SUB
+   - Shard by docId across 100 Redis instances
+   - Each instance: 100K subscriptions
+   - Total capacity: 10M active documents
+   - Eviction policy: LRU (inactive docs removed)
+
+5. DOCUMENT STORAGE
+   - Partition by hash(docId) % N
+   - Active docs (edited in last 7 days): PostgreSQL (fast access)
+   - Inactive docs: S3 (cheap storage)
+   - Auto-archival job: Moves old docs to S3 daily
+
+6. DATABASE OPTIMIZATION
+   - Read replicas: 5-10 replicas for read-heavy queries
+   - Connection pooling: HikariCP (max 100 connections per instance)
+   - Indexing: (userId, createdAt), (docId), (status)
+   - Partitioning: Partition by createdAt (monthly partitions)
+
+7. CACHING STRATEGY
+   - Hot documents (20% most accessed): Redis cache
+   - Cache hit ratio: 80% (80/20 rule)
+   - TTL: 1 hour for docs, 24 hours for sessions
+   - Cache invalidation: On document update
+
+8. CDN
+   - Serve static assets (JS, CSS, images)
+   - Reduce latency for global users
+   - CloudFront/Cloudflare
+
+9. LOAD BALANCING
+   - Geographic load balancing: Route to nearest region
+   - Health checks: Every 30 seconds
+   - Auto-failover: <5 seconds
+
+
+================================================================================
+DEEP DIVE: HOW TO HANDLE 10M CONCURRENT USERS?
+================================================================================
+
+CHALLENGE: 10M users editing simultaneously
+
+SOLUTION 1: WebSocket Connection Management
+- 1000 WebSocket servers
+- Each server: 10K connections
+- Total: 10M connections
+- Memory per connection: ~10KB
+- Total memory: 100 GB (distributed across servers)
+
+SOLUTION 2: Connection Pooling
+- Use long-polling as fallback for clients that can't maintain WebSocket
+- Reduces concurrent connections by 50%
+
+SOLUTION 3: Regional Deployment
+- Deploy in multiple regions (US, EU, Asia)
+- Route users to nearest region
+- Reduces latency and distributes load
+
+SOLUTION 4: Kafka Partitioning
+- 1000 Kafka partitions
+- Each partition: 10K ops/sec
+- Total: 10M ops/sec
+- Parallel processing by 100 Operation Processor instances
+
+
+================================================================================
+DEEP DIVE: HOW TO HANDLE NETWORK PARTITIONS?
+================================================================================
+
+SCENARIO: User A and User B both offline, editing same document
+
+STEP 1: Both users edit locally
+- User A: Inserts "Hello" at position 0
+- User B: Inserts "World" at position 0
+- Both have local CRDT state
+
+STEP 2: Both come online
+- User A sends operations to server
+- User B sends operations to server
+
+STEP 3: CRDT merges operations
+- CRDT uses ID ordering to resolve conflict
+- If A's ID < B's ID: Result is "HelloWorld"
+- If B's ID < A's ID: Result is "WorldHello"
+- Deterministic! All users see same result
+
+STEP 4: Server broadcasts merged state
+- All users receive merged operations
+- All users apply CRDT transformations
+- All users converge to same state
+
+KEY: CRDT guarantees eventual consistency without coordination
+
+
+================================================================================
+DEEP DIVE: HOW TO OPTIMIZE FOR LARGE DOCUMENTS?
+================================================================================
+
+CHALLENGE: 1MB document with 1M characters
+
+PROBLEM 1: Loading entire document is slow
+SOLUTION: Lazy loading
+- Load first 10K characters initially
+- Load more as user scrolls
+- Use pagination/virtualization
+
+PROBLEM 2: CRDT metadata is large
+SOLUTION: Compression
+- Compress CRDT metadata (gzip)
+- Store compressed in S3
+- Decompress on load
+
+PROBLEM 3: Too many operations to replay
+SOLUTION: Snapshots
+- Create snapshot every 1000 operations
+- Store snapshot + recent operations
+- On load: Load snapshot + apply recent ops
+- Reduces replay time from minutes to seconds
+
+
+================================================================================
+TRADE-OFFS & DESIGN DECISIONS
+================================================================================
+
+1. CRDT vs OT
+   ✅ Chosen: CRDT
+   ❌ Rejected: OT
+   - Reason: Offline editing requirement, network partitions
+   - Trade-off: Higher memory overhead
+
+2. KAFKA vs REDIS PUB/SUB (for operation broadcasting)
+   ✅ Chosen: Hybrid (Kafka + Redis)
+   - Kafka: Durability, ordering, replay
+   - Redis: Low latency fan-out
+   - Trade-off: More complex architecture
+
+3. POSTGRESQL vs MONGODB (for document storage)
+   ✅ Chosen: PostgreSQL (active docs) + S3 (inactive docs)
+   ❌ Rejected: MongoDB
+   - Reason: ACID compliance, complex queries
+   - Trade-off: Harder to scale writes (but acceptable)
+
+4. WEBSOCKET vs LONG-POLLING
+   ✅ Chosen: WebSocket (with long-polling fallback)
+   - Reason: Real-time requirement (<100ms)
+   - Trade-off: More complex connection management
+
+5. SYNCHRONOUS vs ASYNCHRONOUS (for document save)
+   ✅ Chosen: Asynchronous (auto-save every 30s)
+   - Reason: Better performance, no blocking
+   - Trade-off: Potential data loss (mitigated by local storage)
+
+
+================================================================================
+MONITORING & OBSERVABILITY
+================================================================================
+
+KEY METRICS:
+- WebSocket connection count
+- Operation latency (p50, p95, p99)
+- Kafka consumer lag
+- Document load time
+- CRDT merge time
+- Cache hit ratio
+- Database query latency
+- Error rate
+
+ALERTS:
+- Consumer lag > 1000 operations
+- Operation latency > 500ms
+- WebSocket connection failures > 5%
+- Database errors > 1%
+- Cache hit ratio < 70%
+
+DASHBOARDS:
+- Real-time collaboration metrics
+- System performance overview
+- Error rate trends
+- User activity heatmap
+
+
+================================================================================
+CAPACITY PLANNING
+================================================================================
+
+COMPUTE:
+- WebSocket servers: 1000 instances (c5.2xlarge)
+- Operation Processor: 100 instances (c5.xlarge)
+- Document Service: 50 instances (c5.xlarge)
+- Total cost: ~$500K/month
+
+STORAGE:
+- PostgreSQL: 30 TB (active docs + metadata)
+- S3: 150 PB (inactive docs + versions)
+- Redis: 1 TB (cache + presence)
+- Total cost: ~$3M/month
+
+NETWORK:
+- Bandwidth: 84 Gbps incoming, 8.4 Gbps outgoing
+- Total cost: ~$100K/month
+
+TOTAL COST: ~$3.6M/month for 100M DAU
+
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+
+WHY HYBRID (KAFKA + REDIS) IS BEST:
+1. Kafka provides:
+   ✅ Durability (operations persisted to disk)
+   ✅ Ordering (per partition/docId)
+   ✅ Replay capability (can replay operations for recovery)
+   ✅ Audit log (compliance requirement)
+   ✅ Scalability (add more partitions)
+
+2. Redis Pub/Sub provides:
+   ✅ Low latency (<10ms fan-out)
+   ✅ Simple subscription model
+   ✅ Broadcast to all servers instantly
+
+3. Trade-off:
+   - Slightly more complex architecture
+   - But achieves both durability AND low latency
+   - Industry standard (used by Slack, Discord, etc.)
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. CREATE DOCUMENT
+POST /api/documents
+{"title": "Untitled Document"}
+Response (201): {"document_id": "doc_123", "title": "Untitled Document"}
+
+2. EDIT DOCUMENT (WebSocket)
+{"type": "edit", "document_id": "doc_123", "operation": {"insert": "Hello", "position": 0}}
+Response: {"type": "ack", "version": 5}
+
+3. GET DOCUMENT
+GET /api/documents/doc_123
+Response (200): {"document_id": "doc_123", "title": "My Doc", "content": "Hello world", "version": 5}
+
+4. SHARE DOCUMENT
+POST /api/documents/doc_123/share
+{"email": "user@example.com", "permission": "edit"}
+Response (201): {"share_id": "share_456"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict
+
+INTERVIEW Q&A:
+Q: How do you handle concurrent edits?
+A: Operational Transformation (OT) or CRDT to merge conflicting edits
+
+Q: How do you sync changes in real-time?
+A: WebSocket for live updates, broadcast changes to all connected clients
+
+Q: What API endpoints?
+A: POST /api/documents, WebSocket for edits, GET /api/documents/:id, POST /api/documents/:id/share
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+
+
+
+

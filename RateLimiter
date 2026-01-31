@@ -1,0 +1,652 @@
+================================================================================
+RATE LIMITER - API RATE LIMITING SYSTEM
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Distributed rate limiting, algorithms, Redis)
+
+PROBLEM: Prevent abuse by limiting API requests
+- Limit: 100 requests/minute per user
+- Distributed system (multiple servers)
+- Low latency (<1ms overhead)
+- Handle 10K requests/sec
+
+KEY CHALLENGES:
+1. DISTRIBUTED: Multiple servers need to share state
+2. ACCURACY: Don't allow more than limit
+3. LATENCY: <1ms overhead (don't slow down API)
+4. SCALABILITY: 10K requests/sec
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. RATE LIMITING ⭐ CORE
+   - Limit requests per user/IP
+   - Multiple limits (per second, minute, hour, day)
+   - Return 429 (Too Many Requests) when limit exceeded
+
+2. CONFIGURATION
+   - Set different limits for different endpoints
+   - Set different limits for different user tiers (free, premium)
+   - Dynamic limit updates (no restart)
+
+3. MONITORING
+   - Track rate limit violations
+   - Alert when user hits limit frequently
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 10K requests/sec
+   - Support 1M users
+   - Horizontal scaling (stateless with Redis)
+
+2. AVAILABILITY
+   - 99.99% uptime
+   - Redis cluster for high availability
+   - Graceful degradation (allow requests if Redis down)
+
+3. LATENCY
+   - Rate limit check: <1ms (p95)
+   - Redis lookup: <1ms
+
+4. ACCURACY
+   - Accurate within 1% (acceptable for rate limiting)
+   - Trade-off: accuracy vs performance
+
+5. FAIRNESS
+   - Per-user rate limiting (not per-IP)
+   - Prevent one user from consuming all quota
+
+6. OBSERVABILITY
+   - Track rate limit violations
+   - Alert on high violation rate
+   - Dashboard showing usage per user
+
+================================================================================
+ALGORITHMS
+================================================================================
+
+ALGORITHM 1: Token Bucket ⭐ STANDARD
+```
+class TokenBucket:
+    def __init__(self, capacity, refillRate):
+        self.capacity = capacity  // Max tokens
+        self.tokens = capacity
+        self.refillRate = refillRate  // Tokens added per second
+        self.lastRefill = now()
+    
+    def allowRequest(self):
+        // Refill tokens
+        elapsed = now() - self.lastRefill
+        tokensToAdd = elapsed * self.refillRate
+        self.tokens = min(self.capacity, self.tokens + tokensToAdd)
+        self.lastRefill = now()
+        
+        // Check if request allowed
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True
+        else:
+            return False
+```
+
+TRADE-OFF:
+- ✅ Smooth traffic (allows bursts up to capacity)
+- ✅ Simple to implement
+- ❌ Requires state (tokens, lastRefill)
+
+ALGORITHM 2: Leaky Bucket
+```
+class LeakyBucket:
+    def __init__(self, capacity, leakRate):
+        self.capacity = capacity
+        self.queue = []
+        self.leakRate = leakRate  // Requests processed per second
+    
+    def allowRequest(self):
+        // Remove leaked requests
+        leaked = (now() - self.lastLeak) * self.leakRate
+        self.queue = self.queue[leaked:]
+        self.lastLeak = now()
+        
+        // Check if queue has space
+        if len(self.queue) < self.capacity:
+            self.queue.append(now())
+            return True
+        else:
+            return False
+```
+
+TRADE-OFF:
+- ✅ Smooth output rate
+- ❌ Doesn't allow bursts
+
+ALGORITHM 3: Fixed Window Counter
+```
+function allowRequest(userId):
+    currentWindow = now() / 60  // 1-minute windows
+    key = f"rate_limit:{userId}:{currentWindow}"
+    
+    count = redis.incr(key)
+    redis.expire(key, 60)
+    
+    if count <= 100:
+        return True
+    else:
+        return False
+```
+
+TRADE-OFF:
+- ✅ Simple, memory efficient
+- ❌ Burst at window boundaries (200 requests in 2 seconds)
+
+ALGORITHM 4: Sliding Window Log
+```
+function allowRequest(userId):
+    now = currentTimestamp()
+    key = f"rate_limit:{userId}"
+    
+    // Remove old requests (older than 1 minute)
+    redis.zremrangebyscore(key, 0, now - 60)
+    
+    // Count requests in last minute
+    count = redis.zcard(key)
+    
+    if count < 100:
+        // Add current request
+        redis.zadd(key, now, now)
+        redis.expire(key, 60)
+        return True
+    else:
+        return False
+```
+
+TRADE-OFF:
+- ✅ Accurate (no burst at boundaries)
+- ❌ Memory intensive (store all requests)
+
+ALGORITHM 5: Sliding Window Counter ⭐ BEST
+```
+function allowRequest(userId):
+    now = currentTimestamp()
+    currentWindow = now / 60
+    previousWindow = currentWindow - 1
+    
+    currentKey = f"rate_limit:{userId}:{currentWindow}"
+    previousKey = f"rate_limit:{userId}:{previousWindow}"
+    
+    currentCount = redis.get(currentKey) || 0
+    previousCount = redis.get(previousKey) || 0
+    
+    // Calculate weighted count
+    elapsedInCurrentWindow = now % 60
+    weight = elapsedInCurrentWindow / 60
+    estimatedCount = previousCount * (1 - weight) + currentCount
+    
+    if estimatedCount < 100:
+        redis.incr(currentKey)
+        redis.expire(currentKey, 120)
+        return True
+    else:
+        return False
+```
+
+TRADE-OFF:
+- ✅ Accurate (smooth sliding window)
+- ✅ Memory efficient (only 2 counters)
+- ✅ Best of both worlds
+
+================================================================================
+DISTRIBUTED RATE LIMITING
+================================================================================
+
+PROBLEM: Multiple servers need to share rate limit state
+
+SOLUTION 1: Centralized Redis ⭐ STANDARD
+```
+function allowRequest(userId):
+    // All servers use same Redis instance
+    count = redis.incr(f"rate_limit:{userId}:{currentWindow}")
+    
+    if count <= 100:
+        return True
+    else:
+        return False
+```
+
+TRADE-OFF:
+- ✅ Accurate (single source of truth)
+- ❌ Single point of failure (Redis down = all requests blocked)
+- ❌ Latency (network call to Redis)
+
+SOLUTION 2: Local Cache + Sync
+```
+function allowRequest(userId):
+    // Check local cache first
+    localCount = localCache.get(f"rate_limit:{userId}")
+    
+    if localCount >= 100:
+        return False
+    
+    // Increment in Redis
+    redisCount = redis.incr(f"rate_limit:{userId}")
+    
+    // Update local cache
+    localCache.set(f"rate_limit:{userId}", redisCount)
+    
+    if redisCount <= 100:
+        return True
+    else:
+        return False
+```
+
+TRADE-OFF:
+- ✅ Fast (local cache)
+- ❌ Less accurate (race conditions)
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  API Clients │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+│ (Rate Limiter)│  │ (Rate Limiter)│  │ (Rate Limiter)│
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+                           ▼
+                  ┌───────────────┐
+                  │ Redis Cluster │
+                  │ (Shared State)│
+                  └───────────────┘
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+```python
+class RateLimiter:
+    def __init__(self, redis, limit=100, window=60):
+        self.redis = redis
+        self.limit = limit
+        self.window = window
+    
+    def allow_request(self, user_id):
+        now = time.time()
+        current_window = int(now / self.window)
+        previous_window = current_window - 1
+        
+        current_key = f"rate_limit:{user_id}:{current_window}"
+        previous_key = f"rate_limit:{user_id}:{previous_window}"
+        
+        # Get counts
+        current_count = int(self.redis.get(current_key) or 0)
+        previous_count = int(self.redis.get(previous_key) or 0)
+        
+        # Calculate weighted count
+        elapsed = now % self.window
+        weight = elapsed / self.window
+        estimated_count = previous_count * (1 - weight) + current_count
+        
+        if estimated_count < self.limit:
+            # Increment counter
+            self.redis.incr(current_key)
+            self.redis.expire(current_key, self.window * 2)
+            return True
+        else:
+            return False
+
+# Usage
+@app.route("/api/endpoint")
+def endpoint():
+    user_id = request.headers.get("User-ID")
+    
+    if not rate_limiter.allow_request(user_id):
+        return {"error": "Rate limit exceeded"}, 429
+    
+    # Process request
+    return {"data": "success"}
+```
+
+================================================================================
+HTTP HEADERS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+STANDARD RATE LIMIT HEADERS (RFC 6585):
+
+REQUEST HEADERS:
+```
+X-RateLimit-Limit: 100           // Max requests allowed in window
+X-RateLimit-Remaining: 42        // Requests remaining in current window
+X-RateLimit-Reset: 1640995200    // Unix timestamp when limit resets
+X-RateLimit-Retry-After: 30      // Seconds until retry (when rate limited)
+```
+
+RESPONSE HEADERS (when rate limited):
+```
+HTTP/1.1 429 Too Many Requests
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 1640995200
+Retry-After: 30                  // Standard HTTP header
+Content-Type: application/json
+
+{
+  "error": "Rate limit exceeded",
+  "message": "You have exceeded the rate limit of 100 requests per minute",
+  "retry_after": 30
+}
+```
+
+IMPLEMENTATION WITH HEADERS:
+```python
+class RateLimiter:
+    def check_rate_limit(self, user_id):
+        now = time.time()
+        current_window = int(now / self.window)
+        previous_window = current_window - 1
+
+        current_key = f"rate_limit:{user_id}:{current_window}"
+        previous_key = f"rate_limit:{user_id}:{previous_window}"
+
+        # Get counts
+        current_count = int(self.redis.get(current_key) or 0)
+        previous_count = int(self.redis.get(previous_key) or 0)
+
+        # Calculate weighted count
+        elapsed = now % self.window
+        weight = elapsed / self.window
+        estimated_count = previous_count * (1 - weight) + current_count
+
+        # Calculate reset time
+        reset_time = (current_window + 1) * self.window
+
+        # Calculate remaining requests
+        remaining = max(0, self.limit - int(estimated_count))
+
+        if estimated_count < self.limit:
+            # Increment counter
+            self.redis.incr(current_key)
+            self.redis.expire(current_key, self.window * 2)
+
+            return {
+                "allowed": True,
+                "limit": self.limit,
+                "remaining": remaining - 1,
+                "reset": int(reset_time)
+            }
+        else:
+            return {
+                "allowed": False,
+                "limit": self.limit,
+                "remaining": 0,
+                "reset": int(reset_time),
+                "retry_after": int(reset_time - now)
+            }
+
+# Flask/FastAPI Middleware
+@app.before_request
+def rate_limit_middleware():
+    # Extract user identifier
+    user_id = request.headers.get("X-User-ID") or \
+              request.headers.get("Authorization") or \
+              request.remote_addr  # Fallback to IP
+
+    # Check rate limit
+    result = rate_limiter.check_rate_limit(user_id)
+
+    # Add headers to response
+    response.headers["X-RateLimit-Limit"] = str(result["limit"])
+    response.headers["X-RateLimit-Remaining"] = str(result["remaining"])
+    response.headers["X-RateLimit-Reset"] = str(result["reset"])
+
+    if not result["allowed"]:
+        response.headers["Retry-After"] = str(result["retry_after"])
+        return {
+            "error": "Rate limit exceeded",
+            "retry_after": result["retry_after"]
+        }, 429
+```
+
+================================================================================
+RATE LIMITING STRATEGIES
+================================================================================
+
+STRATEGY 1: Per User ID
+```python
+user_id = request.headers.get("X-User-ID")
+rate_limiter.check(user_id)
+```
+- ✅ Fair (each user gets same limit)
+- ❌ Requires authentication
+
+STRATEGY 2: Per IP Address
+```python
+ip = request.remote_addr
+rate_limiter.check(ip)
+```
+- ✅ Works for anonymous users
+- ❌ Unfair (NAT, proxies share IP)
+
+STRATEGY 3: Per API Key
+```python
+api_key = request.headers.get("X-API-Key")
+rate_limiter.check(api_key)
+```
+- ✅ Best for public APIs
+- ✅ Easy to track usage
+
+STRATEGY 4: Tiered Limits
+```python
+def get_limit(user_id):
+    user = db.get_user(user_id)
+
+    if user.tier == "free":
+        return 100  # 100 requests/minute
+    elif user.tier == "premium":
+        return 1000  # 1000 requests/minute
+    elif user.tier == "enterprise":
+        return 10000  # 10000 requests/minute
+
+limit = get_limit(user_id)
+rate_limiter.check(user_id, limit)
+```
+
+STRATEGY 5: Per Endpoint
+```python
+endpoint = request.path
+key = f"{user_id}:{endpoint}"
+
+# Different limits for different endpoints
+limits = {
+    "/api/search": 10,      # Expensive operation
+    "/api/users": 100,      # Normal operation
+    "/api/health": 1000     # Cheap operation
+}
+
+limit = limits.get(endpoint, 100)
+rate_limiter.check(key, limit)
+```
+
+================================================================================
+ADVANCED FEATURES
+================================================================================
+
+FEATURE 1: Rate Limit Bypass (Whitelisting)
+```python
+WHITELISTED_IPS = ["10.0.0.1", "10.0.0.2"]
+WHITELISTED_USERS = ["admin", "monitoring"]
+
+def should_rate_limit(user_id, ip):
+    if ip in WHITELISTED_IPS:
+        return False
+    if user_id in WHITELISTED_USERS:
+        return False
+    return True
+```
+
+FEATURE 2: Dynamic Rate Limits
+```python
+def get_dynamic_limit(user_id):
+    # Increase limit during off-peak hours
+    hour = datetime.now().hour
+
+    base_limit = 100
+
+    if 0 <= hour < 6:  # Night time
+        return base_limit * 2
+    elif 9 <= hour < 17:  # Business hours
+        return base_limit
+    else:
+        return base_limit * 1.5
+```
+
+FEATURE 3: Burst Allowance
+```python
+class TokenBucketRateLimiter:
+    def __init__(self, rate=100, burst=200):
+        self.rate = rate      # Sustained rate (100/min)
+        self.burst = burst    # Burst capacity (200)
+
+    def allow_request(self, user_id):
+        # Allow bursts up to 200 requests
+        # But sustained rate is 100/min
+        ...
+```
+
+FEATURE 4: Rate Limit Analytics
+```python
+def track_rate_limit_violation(user_id, endpoint):
+    # Log to analytics
+    analytics.track("rate_limit_exceeded", {
+        "user_id": user_id,
+        "endpoint": endpoint,
+        "timestamp": time.time()
+    })
+
+    # Alert if user hits limit frequently
+    violations = redis.incr(f"violations:{user_id}")
+
+    if violations > 10:
+        alert.send(f"User {user_id} hit rate limit {violations} times")
+```
+
+================================================================================
+INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What headers do you return when rate limiting?
+A: X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After
+
+Q2: How do you identify users for rate limiting?
+A: User ID (authenticated), API Key (public APIs), IP address (fallback)
+
+Q3: What HTTP status code do you return?
+A: 429 Too Many Requests
+
+Q4: How do you handle distributed rate limiting?
+A: Centralized Redis with atomic INCR operations
+
+Q5: What algorithm is best?
+A: Sliding Window Counter (accurate + memory efficient)
+
+Q6: How do you prevent race conditions?
+A: Use Redis atomic operations (INCR, ZADD)
+
+Q7: What if Redis goes down?
+A: Fail open (allow requests) or fail closed (block requests)
+   - Fail open: Better UX, risk of abuse
+   - Fail closed: Safer, worse UX
+
+Q8: How do you handle different limits for different endpoints?
+A: Use composite key: f"{user_id}:{endpoint}"
+
+Q9: How do you test rate limiting?
+A: Send 101 requests in 1 minute, verify 101st returns 429
+
+Q10: How do you monitor rate limiting?
+A: Track violations, alert on frequent violators, dashboard
+
+================================================================================
+COMPARISON WITH ALTERNATIVES
+================================================================================
+
+NGINX RATE LIMITING:
+```nginx
+limit_req_zone $binary_remote_addr zone=mylimit:10m rate=10r/s;
+
+server {
+    location /api/ {
+        limit_req zone=mylimit burst=20;
+    }
+}
+```
+- ✅ Fast (in-memory)
+- ✅ No external dependencies
+- ❌ Not distributed (per server)
+
+CLOUDFLARE RATE LIMITING:
+- ✅ DDoS protection
+- ✅ Global (all servers)
+- ❌ Expensive ($20/month)
+
+KONG API GATEWAY:
+- ✅ Built-in rate limiting
+- ✅ Distributed (Redis)
+- ❌ Complex setup
+
+AWS API GATEWAY:
+- ✅ Managed service
+- ✅ Automatic scaling
+- ❌ Vendor lock-in
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+RATE LIMITER PATTERN (not API endpoints, but request flow):
+
+1. ALLOWED REQUEST
+GET /api/users/123
+→ Rate Limiter (check Redis) → Allowed (count < limit)
+Response (200): {"user_id": 123, "name": "John"}
+Headers: X-RateLimit-Limit: 100, X-RateLimit-Remaining: 95
+
+2. RATE LIMITED REQUEST
+GET /api/users/123
+→ Rate Limiter (check Redis) → Rejected (count >= limit)
+Response (429): {"error": "rate_limit_exceeded", "retry_after": 3600}
+Headers: X-RateLimit-Limit: 100, X-RateLimit-Remaining: 0, Retry-After: 3600
+
+HTTP STATUS CODES:
+200 OK, 429 Too Many Requests
+
+INTERVIEW Q&A:
+Q: What algorithms for rate limiting?
+A: Token bucket, leaky bucket, fixed window, sliding window
+
+Q: How do you implement distributed rate limiting?
+A: Redis with INCR command and TTL, or sliding window with sorted sets
+
+Q: What headers?
+A: X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After
+
+COST: ~$5K/month for 10K requests/sec (Redis cluster)
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

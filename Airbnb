@@ -1,0 +1,644 @@
+================================================================================
+AIRBNB - VACATION RENTAL PLATFORM
+================================================================================
+🟠 LEVEL 3 - CORE HARD (Geospatial search, booking, availability calendar)
+
+PROBLEM: Build vacation rental platform like Airbnb/Vrbo
+- Search properties by location
+- Book properties (check availability)
+- Handle 7M listings, 1M bookings/day
+
+KEY CHALLENGES:
+1. GEOSPATIAL SEARCH: Find properties within radius
+2. AVAILABILITY: Check if property available for dates
+3. BOOKING CONFLICTS: Prevent double-booking
+4. PRICING: Dynamic pricing based on demand
+5. SCALABILITY: 7M listings, 1M bookings/day
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+1. SEARCH ⭐ CORE
+   - Search by location (city, lat/lon, radius)
+   - Filter by dates, guests, price, amenities
+   - Sort by price, rating, distance
+
+2. BOOKING
+   - Check availability for dates
+   - Book property (payment)
+   - Cancel booking (refund policy)
+
+3. LISTING MANAGEMENT
+   - Add/update property
+   - Set pricing (per night)
+   - Set availability calendar
+   - Upload photos
+
+4. REVIEWS
+   - Write review after stay
+   - Rate property (1-5 stars)
+   - Host can respond
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SCALABILITY
+   - Handle 7M listings, 1M bookings/day
+   - Support 116 searches/sec, 12 bookings/sec
+   - Horizontal scaling of API servers
+   - Database sharding by location/listing_id
+
+2. AVAILABILITY
+   - 99.9% uptime (8.76 hours downtime/year)
+   - Multi-region deployment
+   - Database replication (master-slave)
+   - Graceful degradation (show cached results if search slow)
+
+3. CONSISTENCY
+   - Strong consistency for bookings (prevent double-booking)
+   - Eventual consistency for search results (acceptable)
+   - Distributed transactions for payment + booking
+
+4. LATENCY
+   - Search: <500ms (p95)
+   - Booking: <2s (p95)
+   - API response: <200ms (p95)
+
+5. DURABILITY
+   - Bookings: Never lose data (replicate to 3+ nodes)
+   - Photos: Store in S3 with 99.999999999% durability
+   - Database backups: Daily + point-in-time recovery
+
+6. SECURITY
+   - HTTPS for all traffic
+   - PCI compliance for payments
+   - Authentication: OAuth 2.0 / JWT
+   - Authorization: Role-based access control (host, guest, admin)
+   - Data encryption at rest and in transit
+   - Rate limiting: 100 requests/min per user
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+- Listings: 7M
+- Bookings/day: 1M
+- Bookings/sec: 1M / 86400 = 12 bookings/sec
+- Searches/day: 10M
+- Searches/sec: 10M / 86400 = 116 searches/sec
+
+STORAGE:
+- Listings: 7M × 10 KB = 70 GB
+- Bookings: 1M × 1 KB × 365 = 365 GB/year
+- Photos: 7M × 20 photos × 1 MB = 140 TB
+
+COST: ~$100K/month
+
+================================================================================
+ARCHITECTURE
+================================================================================
+
+                    ┌──────────────┐
+                    │  Users       │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌────────────────────────┐
+              │   Load Balancer        │
+              └────────────┬───────────┘
+                           │
+        ┌──────────────────┼──────────────────┐
+        │                  │                  │
+        ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ API Server 1  │  │ API Server 2  │  │ API Server 3  │
+└───────┬───────┘  └───────┬───────┘  └───────┬───────┘
+        │                  │                  │
+        └──────────────────┼──────────────────┘
+                           │
+        ┌──────────────────┼──────────────────┬──────────────────┐
+        │                  │                  │                  │
+        ▼                  ▼                  ▼                  ▼
+┌───────────────┐  ┌───────────────┐  ┌───────────────┐  ┌───────────────┐
+│ PostgreSQL    │  │ ElasticSearch │  │ Redis Cache   │  │ S3 (Photos)   │
+│ (Listings,    │  │ (Geospatial)  │  │               │  │               │
+│  Bookings)    │  │               │  │               │  │               │
+└───────────────┘  └───────────────┘  └───────────────┘  └───────────────┘
+
+================================================================================
+DEEP DIVE 1: GEOSPATIAL SEARCH ⭐ INTERVIEW FAVORITE
+================================================================================
+
+PROBLEM: Find properties within 10 km of (lat=37.7749, lon=-122.4194) San Francisco
+
+GEOSPATIAL INDEXING OPTIONS:
+
+OPTION 1: QuadTree (In-Memory Spatial Index)
+
+CONCEPT:
+- Recursively divide 2D space into 4 quadrants (NW, NE, SW, SE)
+- Each node has capacity (e.g., 4 points)
+- When capacity exceeded, subdivide into 4 children
+- Tree grows dynamically as data is added
+- Query: Traverse tree, only visit quadrants that intersect search area
+
+HOW IT WORKS:
+1. Start with entire map as root node
+2. Add listing → if node has space, add it
+3. If node full → subdivide into 4 quadrants, redistribute points
+4. Search within radius → only check relevant quadrants (prune search space)
+
+EXAMPLE:
+- San Francisco map divided into 4 quadrants
+- NW quadrant has 100 listings → subdivide again
+- NE quadrant has 2 listings → no subdivision needed
+- Search near Golden Gate Bridge → only check NW quadrant (skip other 3)
+
+TRADE-OFFS:
+✅ Dynamic: Tree grows/shrinks as listings added/removed (GOOD for Airbnb!)
+✅ Efficient queries: O(log n) average, prunes search space
+✅ Handles clustering: Subdivides dense areas more than sparse areas
+✅ Good for frequently changing data (new listings, removed listings)
+❌ In-memory only: Can't persist to disk easily
+❌ Unbalanced if data heavily clustered (e.g., all listings in downtown)
+❌ Hard to distribute: Entire tree must fit in one server's memory
+❌ Rebuild cost: Rebalancing on updates can be expensive
+
+WHEN TO USE:
+✅ Small to medium datasets (<1M points) that fit in memory
+✅ Frequently changing data (listings added/removed daily)
+✅ Single-server deployment
+❌ Large datasets (>10M listings) - use Geohash or S2 instead
+❌ Distributed systems - use Geohash for easy sharding
+
+OPTION 2: Geohash ⭐ INDUSTRY STANDARD
+
+CONCEPT:
+- Encode lat/lon into a short string (e.g., "9q8yy9")
+- Nearby locations have similar prefixes
+- Use string prefix matching for proximity search
+- Works with any database (just store as VARCHAR)
+
+HOW IT WORKS:
+1. Divide world into grid (like chess board)
+2. Encode each cell with a character (0-9, a-z)
+3. Subdivide each cell recursively → longer string = more precise
+4. "9q8yy" = San Francisco area (~5km cell)
+5. "9q8yy9" = More precise (~1.2km cell)
+6. Search: Find all geohashes with same prefix + neighbors
+
+EXAMPLE:
+- Listing at (37.7749, -122.4194) → Geohash "9q8yy9"
+- Search within 5km → Query geohashes: "9q8yy9", "9q8yy8", "9q8yyb", etc.
+- Database: WHERE geohash IN ('9q8yy9', '9q8yy8', '9q8yyb', ...)
+- Then filter by exact distance
+
+GEOHASH PRECISION GUIDE:
+- Precision 1: ±2500 km (country-level)
+- Precision 3: ±156 km (state-level)
+- Precision 5: ±5 km (city-level)
+- Precision 6: ±1.2 km (neighborhood) ⭐ RECOMMENDED FOR AIRBNB
+- Precision 7: ±152 m (street-level)
+- Precision 9: ±5 m (building-level)
+
+TRADE-OFFS:
+✅ Simple: Just store string in database (VARCHAR column)
+✅ Works with any database: PostgreSQL, MySQL, MongoDB, Redis
+✅ Easy to shard: Shard by geohash prefix (e.g., "9q" = SF, "dr" = NYC)
+✅ Human-readable: "9q8yy" clearly represents SF area
+✅ Efficient: String prefix index is fast (B-tree index)
+❌ Edge cases: Points near cell boundaries need to check neighbors
+❌ Multiple queries: Need to query 9 cells (center + 8 neighbors) for radius
+❌ Not perfect for circles: Geohash cells are squares, not circles
+
+WHEN TO USE:
+✅ Need to shard by location (different servers for different cities)
+✅ Using standard databases (PostgreSQL, MySQL)
+✅ Want simple implementation (just string matching)
+✅ Airbnb, Yelp, most location-based apps use this!
+
+OPTION 3: S2 Geometry (Google) ⭐ MOST ACCURATE
+
+CONCEPT:
+- Maps sphere (Earth) to cube, then divides cube into cells
+- Hierarchical like QuadTree but on a sphere
+- Each cell has unique 64-bit ID
+- Better handles poles, dateline, and curved surfaces
+
+HOW IT WORKS:
+1. Project Earth onto a cube (6 faces)
+2. Recursively subdivide each face into 4 cells (like QuadTree)
+3. Each cell gets a 64-bit ID (hierarchical)
+4. Parent cell ID is prefix of child cell IDs
+5. Search: Find cells covering search area, query by cell IDs
+
+EXAMPLE:
+- San Francisco → S2 Cell ID: 0x8085874000000000 (level 10)
+- Search 5km radius → Get covering cells (8-12 cells)
+- Query: WHERE s2_cell_id IN (cell1, cell2, ..., cell12)
+- Filter by exact distance
+
+TRADE-OFFS:
+✅ Most accurate: Handles spherical geometry correctly (no distortion)
+✅ Handles edge cases: Poles, international dateline, large areas
+✅ Hierarchical: Like QuadTree but for sphere
+✅ Used by Google Maps, Uber, Foursquare (battle-tested)
+✅ Better coverage: Cells fit circles better than Geohash squares
+❌ Complex: Requires S2 library, harder to understand
+❌ Not human-readable: Cell IDs are 64-bit integers
+❌ Overkill for most apps: Geohash is simpler and good enough
+
+WHEN TO USE:
+✅ Global scale (Uber, Google Maps) - need to handle poles/dateline
+✅ Need extreme accuracy (ride-sharing, navigation)
+✅ Large search areas (>100km radius)
+❌ Simple city-level search - Geohash is easier
+❌ Want to shard by city - Geohash is more intuitive
+
+OPTION 4: PostgreSQL PostGIS (R-tree Index)
+
+CONCEPT:
+- PostgreSQL extension for geospatial data
+- Uses R-tree index (like QuadTree but for rectangles)
+- Native support for geography/geometry types
+- Rich spatial functions (distance, intersection, etc.)
+
+HOW IT WORKS:
+1. Store location as GEOGRAPHY type (not just lat/lon columns)
+2. Create GIST index (Generalized Search Tree) → uses R-tree internally
+3. R-tree groups nearby points into bounding rectangles
+4. Query: ST_DWithin(location, point, radius) → uses R-tree index
+5. Returns exact distance using spherical calculations
+
+EXAMPLE:
+- Store: location = POINT(-122.4194, 37.7749)
+- Index: GIST index on location column
+- Query: ST_DWithin(location, POINT(-122.4194, 37.7749), 5000) → within 5km
+- Returns: All listings within 5km, sorted by distance
+
+TRADE-OFFS:
+✅ Built into PostgreSQL: No external dependencies
+✅ GIST index: Fast spatial queries using R-tree
+✅ Accurate: Uses spherical geometry (not flat Earth)
+✅ Rich functions: Distance, intersection, area, buffering, etc.
+✅ ACID transactions: Can combine with booking availability checks
+✅ Good for complex queries: Geo + filters + joins in one query
+❌ Vendor lock-in: Only works with PostgreSQL
+❌ Harder to shard: Spatial indexes don't shard easily
+❌ Slower than Redis: Disk-based, not in-memory
+
+WHEN TO USE:
+✅ Already using PostgreSQL as primary database
+✅ Need ACID transactions (bookings + geo in one transaction)
+✅ Complex queries (geo + availability + price filters)
+✅ Airbnb, real estate apps (properties don't move)
+❌ Real-time updates (drivers moving) - use Redis Geo instead
+❌ Need to shard by city - use Geohash instead
+
+OPTION 5: Redis Geo (In-Memory Geospatial)
+
+CONCEPT:
+- In-memory data structure for geospatial data
+- Uses sorted set with geohash as score
+- Ultra-fast queries (<1ms)
+- Built-in TTL for auto-expiration
+
+HOW IT WORKS:
+1. Store locations in sorted set with geohash as score
+2. GEOADD key longitude latitude member
+3. GEORADIUS key longitude latitude radius → returns nearby members
+4. All operations are in-memory (RAM)
+
+EXAMPLE:
+- GEOADD listings -122.4194 37.7749 "listing_123"
+- GEORADIUS listings -122.4194 37.7749 5 km → returns all listings within 5km
+- Returns in <1ms (in-memory)
+
+TRADE-OFFS:
+✅ Ultra-fast: <1ms query time (in-memory)
+✅ Simple API: GEOADD, GEORADIUS commands
+✅ TTL support: Auto-remove expired data
+✅ Good for caching: Cache popular search results
+❌ In-memory only: Not durable (data lost on restart)
+❌ Limited storage: Can't store all listings (only cache)
+❌ No complex queries: Can't filter by price, amenities, etc.
+
+WHEN TO USE:
+✅ Cache popular searches (e.g., "listings near Times Square")
+✅ Real-time data (driver locations that change frequently)
+✅ Need <1ms latency
+❌ Primary data store - use PostgreSQL instead
+❌ Complex queries - use ElasticSearch instead
+
+OPTION 6: ElasticSearch ⭐ WHEN YOU NEED FULL-TEXT SEARCH
+
+CONCEPT:
+- Search engine with geospatial support
+- Combines full-text search + geo queries
+- Uses Geohash + BKD Tree internally
+- Good for "beach house near San Francisco" searches
+
+HOW IT WORKS:
+1. Index listings with geo_point type
+2. ElasticSearch encodes to Geohash internally
+3. Stores in BKD Tree (Block KD-Tree, disk-based)
+4. Query: Combine text search + geo_distance filter
+5. Returns ranked results by relevance + distance
+EXAMPLE:
+- User searches: "beach house near San Francisco"
+- ElasticSearch: Full-text search for "beach house" + geo search near SF
+- Returns: Listings matching "beach" in description, ranked by relevance + distance
+
+ELASTICSEARCH INTERNALS ⭐ CRITICAL INTERVIEW KNOWLEDGE:
+
+HOW ELASTICSEARCH DOES GEOSPATIAL:
+1. INDEXING: Encodes lat/lon to Geohash ("9q8yy9q8yy9q")
+2. STORAGE: Stores in BKD Tree (Block KD-Tree, like QuadTree but disk-optimized)
+3. QUERYING: Calculates geohash cells covering search radius
+4. FILTERING: Queries BKD Tree, filters by exact distance (Haversine)
+
+WHY BKD TREE?
+- QuadTree: In-memory, good for small datasets
+- BKD Tree: Disk-based, good for large datasets (100M+ listings)
+- Optimized for Lucene's segment-based storage
+
+INTERVIEWER: "How does ElasticSearch do geospatial indexing?"
+YOU SAY: "ElasticSearch uses Geohash + BKD Tree internally. It encodes lat/lon
+to Geohash, stores in BKD Tree (like QuadTree but disk-optimized), and on query,
+calculates which geohash cells cover the search radius, queries BKD Tree, and
+filters by exact distance. So it's essentially managed Geohash + BKD Tree +
+full-text search!"
+
+TRADE-OFFS:
+✅ Full-text search: Search by name, description (not possible with PostGIS/Redis)
+✅ Complex filters: Combine geo + text + range + terms queries
+✅ Relevance scoring: Rank by relevance + distance
+✅ Faceted search: Aggregate by price range, amenities, etc.
+✅ Scalable: Horizontal scaling with shards
+✅ Fast: <100ms for complex queries
+✅ Managed Geohash: Don't need to implement yourself
+❌ Eventually consistent: Not suitable for real-time availability
+❌ Complex setup: Requires ElasticSearch cluster
+❌ Higher cost: More expensive than PostgreSQL
+❌ Not ACID: Can't use for transactional data (bookings)
+❌ Slower than raw Geohash: Extra overhead from Lucene
+
+================================================================================
+WHY NOT ELASTICSEARCH FOR AIRBNB? ⭐ CRITICAL INTERVIEW ANSWER
+================================================================================
+
+INTERVIEWER: "Why not use ElasticSearch for everything?"
+
+YOU SHOULD SAY:
+
+"Great question! ElasticSearch is excellent for SEARCH, but Airbnb needs more than search:
+
+1. AVAILABILITY CHECKING (Strong Consistency Required)
+   - ElasticSearch is eventually consistent (seconds delay)
+   - Can't prevent double-booking with ElasticSearch
+   - Need PostgreSQL with ACID transactions for bookings
+
+2. HYBRID APPROACH (Best of Both Worlds):
+   - PostgreSQL: Bookings, payments, user data (ACID, strong consistency)
+   - ElasticSearch: Search listings by name/description (full-text search)
+   - Redis: Cache popular searches (fast reads)
+
+3. WHEN TO USE ELASTICSEARCH:
+   ✅ Full-text search (search by keywords in name/description)
+   ✅ Complex filters (price range + amenities + location + text)
+   ✅ Faceted search (show counts: '50 listings with pool')
+   ✅ Autocomplete (suggest listings as you type)
+
+4. WHEN NOT TO USE ELASTICSEARCH:
+   ❌ Transactional data (bookings, payments)
+   ❌ Strong consistency required (prevent double-booking)
+   ❌ Simple geospatial queries (Redis Geo is faster)
+   ❌ Primary data store (use PostgreSQL as source of truth)
+
+5. AIRBNB'S ACTUAL ARCHITECTURE:
+   - PostgreSQL: Source of truth (listings, bookings, users)
+   - ElasticSearch: Search index (synced from PostgreSQL via Kafka)
+   - Redis: Cache (popular searches, session data)
+   - This gives us: ACID + Full-text search + Speed"
+
+================================================================================
+DECISION MATRIX: WHEN TO CHOOSE EACH OPTION ⭐ MEMORIZE THIS
+================================================================================
+
+| Use Case | Choose | Why |
+|----------|--------|-----|
+| **Simple radius search** (find nearby) | Redis Geo | Fastest (<1ms), simple |
+| **Full-text + geo search** (search "beach house near SF") | ElasticSearch | Only option with full-text |
+| **Transactional geo data** (bookings, orders) | PostGIS | ACID transactions |
+| **Extreme accuracy** (poles, dateline) | S2 Geometry | Most accurate |
+| **Easy sharding** (shard by city) | Geohash | Simple string prefix |
+| **Real-time driver matching** (Uber) | Redis Geo | Ultra-fast, in-memory |
+| **Historical geo queries** (analytics) | PostGIS | Rich spatial functions |
+| **Hybrid (search + transactions)** | PostgreSQL + ElasticSearch | Best of both |
+
+RECOMMENDATION FOR AIRBNB: PostgreSQL (PostGIS) + ElasticSearch + Redis
+- PostgreSQL: Primary data store (listings, bookings, users) with PostGIS for geo
+- ElasticSearch: Search index for full-text search (synced from PostgreSQL)
+- Redis: Cache popular searches (geohash as key, TTL 1 hour)
+- Kafka: Stream changes from PostgreSQL to ElasticSearch
+
+================================================================================
+DEEP DIVE 2: AVAILABILITY CALENDAR
+================================================================================
+
+PROBLEM: Check if property available for dates
+
+APPROACH 1: Bookings Table
+```
+CREATE TABLE bookings (
+    booking_id BIGINT PRIMARY KEY,
+    listing_id BIGINT,
+    check_in DATE,
+    check_out DATE,
+    status VARCHAR(20),  -- "CONFIRMED", "CANCELLED"
+    INDEX idx_listing_dates (listing_id, check_in, check_out)
+);
+
+function isAvailable(listingId, checkIn, checkOut):
+    // Check for overlapping bookings
+    overlapping = db.query("SELECT * FROM bookings WHERE listing_id=? AND status='CONFIRMED' AND ((check_in <= ? AND check_out >= ?) OR (check_in >= ? AND check_in < ?))",
+                           listingId, checkOut, checkIn, checkIn, checkOut)
+    
+    return len(overlapping) == 0
+```
+
+TRADE-OFF:
+- ✅ Simple
+- ❌ Slow for many bookings (scan all bookings)
+
+APPROACH 2: Availability Calendar (Bitmap) ⭐
+```
+// Store availability as bitmap (1 = available, 0 = booked)
+// Example: "111111000011111" (first 6 days available, next 4 booked, next 5 available)
+
+CREATE TABLE availability (
+    listing_id BIGINT PRIMARY KEY,
+    calendar BYTEA  -- Bitmap (365 days)
+);
+
+function isAvailable(listingId, checkIn, checkOut):
+    calendar = db.query("SELECT calendar FROM availability WHERE listing_id=?", listingId)
+    
+    // Check if all days in range are available
+    startDay = (checkIn - today()).days
+    endDay = (checkOut - today()).days
+    
+    for day in range(startDay, endDay):
+        if not calendar[day]:
+            return False
+    
+    return True
+
+function book(listingId, checkIn, checkOut):
+    // Mark days as booked (set bits to 0)
+    startDay = (checkIn - today()).days
+    endDay = (checkOut - today()).days
+    
+    db.update("UPDATE availability SET calendar = setBits(calendar, ?, ?, 0) WHERE listing_id=?",
+              startDay, endDay, listingId)
+```
+
+TRADE-OFF:
+- ✅ Fast (bitmap operations)
+- ✅ Compact (365 days = 46 bytes)
+- ❌ More complex
+
+================================================================================
+DEEP DIVE 3: BOOKING FLOW (PREVENT DOUBLE-BOOKING)
+================================================================================
+
+PROBLEM: Two users try to book same property for same dates
+
+SOLUTION: Pessimistic Locking ⭐
+```
+function bookProperty(listingId, checkIn, checkOut, userId):
+    transaction.begin()
+    
+    // Lock listing (prevent concurrent bookings)
+    listing = db.query("SELECT * FROM listings WHERE listing_id=? FOR UPDATE", listingId)
+    
+    // Check availability
+    if not isAvailable(listingId, checkIn, checkOut):
+        transaction.rollback()
+        return {"error": "Property not available"}
+    
+    // Create booking
+    bookingId = db.insert("INSERT INTO bookings (listing_id, user_id, check_in, check_out, status) VALUES (?, ?, ?, ?, 'PENDING')",
+                          listingId, userId, checkIn, checkOut)
+    
+    // Process payment
+    paymentResult = paymentGateway.charge(userId, listing.price_per_night * (checkOut - checkIn).days)
+    
+    if paymentResult.success:
+        // Confirm booking
+        db.update("UPDATE bookings SET status='CONFIRMED' WHERE booking_id=?", bookingId)
+        
+        // Mark as booked in availability calendar
+        markBooked(listingId, checkIn, checkOut)
+        
+        transaction.commit()
+        return {"booking_id": bookingId}
+    else:
+        transaction.rollback()
+        return {"error": "Payment failed"}
+```
+
+TRADE-OFF:
+- ✅ Prevents double-booking (guaranteed)
+- ❌ Slower (locks block other transactions)
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+```sql
+CREATE TABLE listings (
+    listing_id BIGINT PRIMARY KEY,
+    host_id BIGINT,
+    title VARCHAR(255),
+    description TEXT,
+    lat DECIMAL(9,6),
+    lon DECIMAL(9,6),
+    price_per_night DECIMAL(10,2),
+    max_guests INT,
+    bedrooms INT,
+    bathrooms INT,
+    amenities TEXT[],
+    avg_rating DECIMAL(3,2),
+    review_count INT,
+    INDEX idx_location (lat, lon)
+);
+
+CREATE TABLE bookings (
+    booking_id BIGINT PRIMARY KEY,
+    listing_id BIGINT,
+    user_id BIGINT,
+    check_in DATE,
+    check_out DATE,
+    guests INT,
+    total_amount DECIMAL(10,2),
+    status VARCHAR(20),
+    created_at TIMESTAMP,
+    INDEX idx_listing_dates (listing_id, check_in, check_out),
+    INDEX idx_user (user_id)
+);
+
+CREATE TABLE reviews (
+    review_id BIGINT PRIMARY KEY,
+    listing_id BIGINT,
+    user_id BIGINT,
+    rating INT,
+    text TEXT,
+    created_at TIMESTAMP,
+    INDEX idx_listing (listing_id)
+);
+```
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEARCH PROPERTIES
+GET /api/properties/search?lat=37.7749&lng=-122.4194&check_in=2024-01-15&check_out=2024-01-20&guests=2
+Response (200): {"properties": [...], "total": 150}
+
+2. GET PROPERTY DETAILS
+GET /api/properties/prop_123
+Response (200): {"property_id": "prop_123", "title": "Cozy Apartment", "price_per_night": 150, ...}
+
+3. CHECK AVAILABILITY
+GET /api/properties/prop_123/availability?check_in=2024-01-15&check_out=2024-01-20
+Response (200): {"available": true}
+
+4. BOOK PROPERTY
+POST /api/bookings
+{"property_id": "prop_123", "check_in": "2024-01-15", "check_out": "2024-01-20", "guests": 2}
+Response (201): {"booking_id": "book_456", "total_amount": 750, "status": "confirmed"}
+
+5. CANCEL BOOKING
+DELETE /api/bookings/book_456
+Response (200): {"refund_amount": 675, "status": "cancelled"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 404 Not Found, 409 Conflict (double-booking)
+
+INTERVIEW Q&A:
+Q: How do you prevent double-booking?
+A: Pessimistic locking - SELECT FOR UPDATE in transaction, check availability, book atomically
+
+Q: How do you check availability?
+A: Query bookings table for overlapping dates, or use availability bitmap
+
+Q: What API endpoints?
+A: GET /api/properties/search, GET /api/properties/:id, POST /api/bookings, DELETE /api/bookings/:id
+
+COST: ~$100K/month for 7M listings, 1M bookings/day
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

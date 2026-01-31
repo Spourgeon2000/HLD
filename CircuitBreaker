@@ -1,0 +1,340 @@
+================================================================================
+CIRCUIT BREAKER - FAULT TOLERANCE PATTERN
+================================================================================
+🟢 LEVEL 1 - EASY (Failure detection, state machine, fallback)
+
+PROBLEM: Prevent cascading failures in microservices
+- Detect when service is failing
+- Stop sending requests to failing service
+- Automatically retry after cooldown period
+
+KEY CHALLENGES:
+1. FAILURE DETECTION: Detect when service is unhealthy
+2. STATE MANAGEMENT: Open, Half-Open, Closed states
+3. FALLBACK: Provide fallback response when circuit open
+
+================================================================================
+STATES
+================================================================================
+
+1. CLOSED (Normal operation)
+   - Requests pass through
+   - Track failures
+   - If failure rate > threshold → OPEN
+
+2. OPEN (Service failing)
+   - Requests fail immediately (don't call service)
+   - Return fallback response
+   - After timeout → HALF-OPEN
+
+3. HALF-OPEN (Testing if service recovered)
+   - Allow limited requests through
+   - If success → CLOSED
+   - If failure → OPEN
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. RELIABILITY
+   - Prevent cascading failures
+   - Fail fast when service down
+   - Automatic recovery detection
+
+2. LATENCY
+   - Circuit check: <1ms
+   - Fallback response: <10ms
+
+3. AVAILABILITY
+   - Graceful degradation
+   - Fallback to cached data
+
+4. OBSERVABILITY
+   - Track state transitions
+   - Alert on circuit open
+   - Metrics: failure rate, success rate
+
+5. CONFIGURABILITY
+   - Failure threshold (default: 5)
+   - Timeout (default: 60s)
+   - Half-open max calls (default: 3)
+
+================================================================================
+IMPLEMENTATION
+================================================================================
+
+```python
+import time
+from enum import Enum
+
+class State(Enum):
+    CLOSED = "CLOSED"
+    OPEN = "OPEN"
+    HALF_OPEN = "HALF_OPEN"
+
+class CircuitBreaker:
+    def __init__(self, failureThreshold=5, timeout=60, halfOpenMaxCalls=3):
+        self.state = State.CLOSED
+        self.failureCount = 0
+        self.successCount = 0
+        self.failureThreshold = failureThreshold
+        self.timeout = timeout  // Seconds before trying again
+        self.halfOpenMaxCalls = halfOpenMaxCalls
+        self.lastFailureTime = None
+    
+    def call(self, func, *args, **kwargs):
+        if self.state == State.OPEN:
+            // Check if timeout expired
+            if time.time() - self.lastFailureTime > self.timeout:
+                // Transition to HALF-OPEN
+                self.state = State.HALF_OPEN
+                self.successCount = 0
+            else:
+                // Circuit still open, fail fast
+                raise Exception("Circuit breaker is OPEN")
+        
+        if self.state == State.HALF_OPEN:
+            // Limit calls in HALF-OPEN state
+            if self.successCount >= self.halfOpenMaxCalls:
+                raise Exception("Circuit breaker is HALF-OPEN (max calls reached)")
+        
+        try:
+            // Call function
+            result = func(*args, **kwargs)
+            
+            // Success
+            self.onSuccess()
+            
+            return result
+        
+        except Exception as e:
+            // Failure
+            self.onFailure()
+            
+            raise e
+    
+    def onSuccess(self):
+        if self.state == State.HALF_OPEN:
+            self.successCount += 1
+            
+            // If enough successes, close circuit
+            if self.successCount >= self.halfOpenMaxCalls:
+                self.state = State.CLOSED
+                self.failureCount = 0
+        
+        elif self.state == State.CLOSED:
+            // Reset failure count on success
+            self.failureCount = 0
+    
+    def onFailure(self):
+        self.failureCount += 1
+        self.lastFailureTime = time.time()
+        
+        if self.state == State.HALF_OPEN:
+            // Failure in HALF-OPEN → back to OPEN
+            self.state = State.OPEN
+        
+        elif self.state == State.CLOSED:
+            // Check if threshold exceeded
+            if self.failureCount >= self.failureThreshold:
+                self.state = State.OPEN
+
+# Usage
+breaker = CircuitBreaker(failureThreshold=5, timeout=60)
+
+def callExternalService():
+    response = http.get("https://api.example.com/data")
+    return response.json()
+
+try:
+    result = breaker.call(callExternalService)
+    print(result)
+except Exception as e:
+    print(f"Circuit breaker prevented call: {e}")
+    // Use fallback
+    result = getCachedData()
+```
+
+================================================================================
+WITH FALLBACK
+================================================================================
+
+```python
+class CircuitBreakerWithFallback:
+    def __init__(self, failureThreshold=5, timeout=60):
+        self.breaker = CircuitBreaker(failureThreshold, timeout)
+    
+    def call(self, func, fallback, *args, **kwargs):
+        try:
+            return self.breaker.call(func, *args, **kwargs)
+        except Exception as e:
+            // Circuit open or function failed, use fallback
+            return fallback()
+
+# Usage
+breaker = CircuitBreakerWithFallback()
+
+def callExternalService():
+    return http.get("https://api.example.com/data").json()
+
+def fallback():
+    return {"data": "cached_data"}
+
+result = breaker.call(callExternalService, fallback)
+```
+
+================================================================================
+MONITORING
+================================================================================
+
+```python
+class MonitoredCircuitBreaker(CircuitBreaker):
+    def __init__(self, name, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.name = name
+        self.metrics = {
+            "total_calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "rejected_calls": 0
+        }
+    
+    def call(self, func, *args, **kwargs):
+        self.metrics["total_calls"] += 1
+        
+        try:
+            result = super().call(func, *args, **kwargs)
+            self.metrics["successful_calls"] += 1
+            return result
+        except Exception as e:
+            if "Circuit breaker is OPEN" in str(e):
+                self.metrics["rejected_calls"] += 1
+            else:
+                self.metrics["failed_calls"] += 1
+            raise e
+    
+    def getMetrics(self):
+        return {
+            "name": self.name,
+            "state": self.state.value,
+            "metrics": self.metrics,
+            "failure_rate": self.metrics["failed_calls"] / max(self.metrics["total_calls"], 1)
+        }
+```
+
+================================================================================
+DISTRIBUTED CIRCUIT BREAKER
+================================================================================
+
+PROBLEM: Multiple instances need to share circuit breaker state
+
+SOLUTION: Store state in Redis
+```python
+class DistributedCircuitBreaker:
+    def __init__(self, redis, serviceName, failureThreshold=5, timeout=60):
+        self.redis = redis
+        self.serviceName = serviceName
+        self.failureThreshold = failureThreshold
+        self.timeout = timeout
+    
+    def call(self, func, *args, **kwargs):
+        state = self.getState()
+        
+        if state == "OPEN":
+            // Check if timeout expired
+            lastFailure = float(self.redis.get(f"cb:{self.serviceName}:last_failure") or 0)
+            if time.time() - lastFailure > self.timeout:
+                self.setState("HALF_OPEN")
+            else:
+                raise Exception("Circuit breaker is OPEN")
+        
+        try:
+            result = func(*args, **kwargs)
+            self.onSuccess()
+            return result
+        except Exception as e:
+            self.onFailure()
+            raise e
+    
+    def getState(self):
+        return self.redis.get(f"cb:{self.serviceName}:state") or "CLOSED"
+    
+    def setState(self, state):
+        self.redis.set(f"cb:{self.serviceName}:state", state)
+    
+    def onSuccess(self):
+        state = self.getState()
+        
+        if state == "HALF_OPEN":
+            // Success in HALF-OPEN → CLOSED
+            self.setState("CLOSED")
+            self.redis.set(f"cb:{self.serviceName}:failure_count", 0)
+    
+    def onFailure(self):
+        failureCount = int(self.redis.get(f"cb:{self.serviceName}:failure_count") or 0)
+        failureCount += 1
+        
+        self.redis.set(f"cb:{self.serviceName}:failure_count", failureCount)
+        self.redis.set(f"cb:{self.serviceName}:last_failure", time.time())
+        
+        if failureCount >= self.failureThreshold:
+            self.setState("OPEN")
+```
+
+================================================================================
+INTERVIEW Q&A ⭐ INTERVIEW FAVORITE
+================================================================================
+
+Q: What are the 3 states?
+A: CLOSED (normal), OPEN (failing, reject requests), HALF-OPEN (testing recovery)
+
+Q: When does circuit open?
+A: When failure count exceeds threshold (e.g., 5 failures)
+
+Q: When does circuit close?
+A: After timeout in OPEN state, transitions to HALF-OPEN, then CLOSED if requests succeed
+
+Q: What is fallback?
+A: Alternative response when circuit is OPEN (e.g., cached data, default value)
+
+Q: How do you implement in distributed system?
+A: Store state in Redis, share across all instances
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+CIRCUIT BREAKER PATTERN (not API endpoints, but request flow):
+
+1. NORMAL REQUEST (Circuit CLOSED)
+GET /api/users/123
+→ Circuit Breaker → Downstream Service
+Response (200): {"user_id": 123, "name": "John"}
+
+2. FAILED REQUEST (Circuit OPEN)
+GET /api/users/123
+→ Circuit Breaker (OPEN) → Fallback
+Response (503): {"error": "service_unavailable", "fallback": "cached_data"}
+
+3. GET CIRCUIT STATE
+GET /api/circuit-breaker/state
+Response (200): {"state": "OPEN", "failure_count": 15, "last_failure": "2024-01-01T10:00:00Z"}
+
+HTTP STATUS CODES:
+200 OK, 503 Service Unavailable (circuit open), 504 Gateway Timeout
+
+INTERVIEW Q&A:
+Q: When does circuit open?
+A: After threshold failures (e.g., 5 failures in 10 seconds)
+
+Q: What is half-open state?
+A: Test state - allow one request to check if service recovered
+
+Q: What libraries?
+A: Hystrix (Netflix), Resilience4j (Java), Polly (.NET)
+
+COST: Minimal (pattern, not infrastructure)
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

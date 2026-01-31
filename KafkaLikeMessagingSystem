@@ -1,0 +1,619 @@
+================================================================================
+KAFKA-LIKE MESSAGING SYSTEM
+================================================================================
+🔴 LEVEL 4 - GOOGLE/UBER HARD (Partitioning, replication, exactly-once semantics)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Pub/Sub, Ordering, Durability)
+4-6 min   | Non-Functional Requirements (Throughput, Latency, Availability)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: Partitioning Strategy
+35-45 min | Deep Dive: Replication & Leader Election
+45-50 min | Deep Dive: Exactly-Once Semantics
+50-55 min | Data Flows (Produce, Consume, Rebalance)
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build distributed messaging system like Apache Kafka
+- Producers publish messages to topics
+- Consumers subscribe to topics and process messages
+- Guarantee ordering within partition
+- Handle millions of messages/sec
+- Durable (don't lose messages)
+
+REAL-WORLD EXAMPLES:
+- Apache Kafka: Industry standard for event streaming
+- Amazon Kinesis: AWS managed streaming service
+- Google Pub/Sub: GCP messaging service
+- Apache Pulsar: Next-gen messaging (multi-tenancy)
+
+KEY CHALLENGES:
+1. THROUGHPUT: Handle 10M messages/sec
+2. ORDERING: Guarantee order within partition
+3. DURABILITY: Don't lose messages (replicate to multiple brokers)
+4. SCALABILITY: Add brokers without downtime
+5. EXACTLY-ONCE: Prevent duplicate processing
+6. CONSUMER GROUPS: Multiple consumers process in parallel
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. PUBLISH MESSAGES ⭐ CORE
+   - Producer sends message to topic
+   - Message has key, value, timestamp
+   - Partition by key (same key → same partition)
+   - Acknowledge after replication
+
+2. CONSUME MESSAGES
+   - Consumer subscribes to topic
+   - Read messages in order (within partition)
+   - Track offset (position in partition)
+   - Commit offset after processing
+
+3. CONSUMER GROUPS
+   - Multiple consumers in same group
+   - Each partition assigned to one consumer
+   - Automatic rebalancing when consumer joins/leaves
+
+4. DURABILITY & REPLICATION
+   - Replicate each partition to 3 brokers
+   - Leader handles reads/writes
+   - Followers replicate from leader
+   - Failover if leader dies
+
+5. RETENTION
+   - Keep messages for 7 days (configurable)
+   - Delete old messages automatically
+   - Support compaction (keep latest value per key)
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. THROUGHPUT: 10M messages/sec (write), 50M messages/sec (read)
+2. LATENCY: <10ms for produce, <1ms for consume
+3. DURABILITY: Don't lose messages (3x replication)
+4. AVAILABILITY: 99.99% (tolerate broker failures)
+5. ORDERING: Guarantee order within partition
+6. SCALABILITY: Add brokers without downtime
+7. EXACTLY-ONCE: Prevent duplicate processing (optional)
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 1000 topics
+- Average 10 partitions per topic = 10,000 partitions
+- 10M messages/sec
+- Average message size: 1 KB
+- Replication factor: 3
+- Retention: 7 days
+
+THROUGHPUT:
+- Write: 10M messages/sec × 1 KB = 10 GB/sec
+- With replication (3x): 30 GB/sec
+- Read: 50M messages/sec × 1 KB = 50 GB/sec (multiple consumers)
+
+STORAGE:
+- Per day: 10M msg/sec × 1 KB × 86400 sec = 864 TB/day
+- With replication (3x): 2.6 PB/day
+- 7 days retention: 18 PB (need compression!)
+- With compression (10x): 1.8 PB
+
+BROKERS:
+- Each broker: 10 TB storage, 1 GB/sec network
+- Need: 1.8 PB / 10 TB = 180 brokers
+- With headroom (2x): 360 brokers
+
+NETWORK:
+- Write: 30 GB/sec = 240 Gbps
+- Read: 50 GB/sec = 400 Gbps
+- Total: 640 Gbps (need multiple data centers!)
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+HIGH-LEVEL ARCHITECTURE:
+================================================================================
+
+┌─────────────────────────────────────────────────────────────────────┐
+│                           PRODUCERS                                 │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐           │
+│  │Producer 1│  │Producer 2│  │Producer 3│  │Producer 4│  ...       │
+│  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘           │
+│       │             │             │             │                   │
+│       │ Publish     │ Publish     │ Publish     │ Publish          │
+│       │ (topic,     │ (topic,     │ (topic,     │ (topic,          │
+│       │  key,       │  key,       │  key,       │  key,            │
+│       │  value)     │  value)     │  value)     │  value)          │
+└───────┼─────────────┼─────────────┼─────────────┼───────────────────┘
+        │             │             │             │
+        ▼             ▼             ▼             ▼
+┌─────────────────────────────────────────────────────────────────────┐
+
+
+
+================================================================================
+DEEP DIVE 1: PARTITIONING STRATEGY
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: How to distribute messages across brokers for parallelism?
+
+WHY PARTITIONING:
+- Parallelism: Multiple consumers process different partitions
+- Scalability: Add more partitions to handle more load
+- Ordering: Guarantee order within partition (not across partitions)
+
+PARTITIONING ALGORITHM:
+```
+function getPartition(message):
+    if message.partition is specified:
+        return message.partition
+
+    if message.key is null:
+        // Round-robin (no ordering guarantee)
+        return random_partition()
+
+    // Hash key to partition (same key → same partition)
+    partition = hash(message.key) % num_partitions
+    return partition
+```
+
+EXAMPLE:
+- Topic: "user-events"
+- Partitions: 10
+- Message 1: key="user123" → hash("user123") % 10 = 3 → Partition 3
+- Message 2: key="user123" → hash("user123") % 10 = 3 → Partition 3 (same!)
+- Message 3: key="user456" → hash("user456") % 10 = 7 → Partition 7
+
+RESULT: All events for user123 go to Partition 3 (ordering guaranteed)
+
+
+CHALLENGE 1: How many partitions?
+
+TOO FEW PARTITIONS:
+- Problem: Limited parallelism (can't add more consumers)
+- Example: 2 partitions → max 2 consumers
+
+TOO MANY PARTITIONS:
+- Problem: Overhead (each partition = file handles, memory)
+- Example: 1000 partitions × 3 replicas = 3000 partition replicas
+
+RULE OF THUMB:
+- Start with: num_partitions = expected_throughput / consumer_throughput
+- Example: 10K msg/sec / 1K msg/sec per consumer = 10 partitions
+- Over-provision: 2x for future growth = 20 partitions
+
+
+CHALLENGE 2: Rebalancing when adding partitions
+
+PROBLEM: Adding partitions changes hash distribution
+- Before: hash(key) % 10
+- After: hash(key) % 20
+- Result: Same key goes to different partition! (breaks ordering)
+
+SOLUTION: Don't add partitions to existing topics
+- Create new topic with more partitions
+- Migrate consumers to new topic
+- Delete old topic after migration
+
+TRADE-OFF:
+- ✅ Preserves ordering
+- ❌ Requires migration (downtime)
+
+
+CHALLENGE 3: Hot partitions
+
+PROBLEM: Uneven key distribution causes hot partitions
+- Example: 90% of messages have key="popular_user"
+- Result: Partition 3 gets 90% of traffic (bottleneck!)
+
+SOLUTION 1: Better key selection
+- Don't use user_id if some users are very active
+- Use composite key: user_id + timestamp_bucket
+- Example: "user123_2026-01-31-12" (distributes across partitions)
+
+SOLUTION 2: Custom partitioner
+- Detect hot keys
+- Split hot keys across multiple partitions
+- Example: "popular_user" → Partitions 3, 4, 5 (round-robin)
+
+TRADE-OFF:
+- ✅ Balanced load
+- ❌ Lose ordering for hot keys
+
+
+OUR CHOICE: Hash partitioning with monitoring
+- Use hash(key) % num_partitions
+- Monitor partition sizes
+- Alert if partition > 2x average size
+- Manually rebalance if needed
+
+
+================================================================================
+DEEP DIVE 2: REPLICATION & LEADER ELECTION
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: Don't lose messages if broker fails
+
+SOLUTION: Replication (3 copies of each partition)
+
+ARCHITECTURE:
+- Each partition has 1 leader + 2 followers
+- Leader handles all reads/writes
+- Followers replicate from leader
+- If leader fails, elect new leader from followers
+
+EXAMPLE:
+```
+Topic: user-events
+Partition 0:
+  - Leader: Broker 1
+  - Follower 1: Broker 2
+  - Follower 2: Broker 3
+
+Partition 1:
+  - Leader: Broker 2
+  - Follower 1: Broker 3
+  - Follower 2: Broker 1
+```
+
+WRITE FLOW:
+1. Producer sends message to leader (Broker 1)
+2. Leader appends to local log
+3. Leader sends message to followers (Broker 2, 3)
+4. Followers append to local log
+5. Followers send ACK to leader
+6. Leader sends ACK to producer (message committed)
+
+
+CHALLENGE 1: When to ACK producer?
+
+OPTION 1: ACK immediately (acks=0)
+- Leader ACKs before writing to disk
+- Fastest (lowest latency)
+- Risk: Lose message if leader crashes before replication
+
+OPTION 2: ACK after leader writes (acks=1)
+- Leader ACKs after writing to local disk
+- Medium latency
+- Risk: Lose message if leader crashes before followers replicate
+
+OPTION 3: ACK after all replicas write (acks=all) ⭐ SAFEST
+- Leader ACKs after all followers replicate
+- Highest latency
+- No data loss (message on 3 brokers)
+
+OUR CHOICE: acks=all for critical data, acks=1 for non-critical
+
+
+CHALLENGE 2: Leader election
+
+SCENARIO: Leader (Broker 1) crashes
+
+STEP 1: Detect failure
+- Zookeeper monitors broker heartbeats
+- If no heartbeat for 10 seconds → broker dead
+
+STEP 2: Elect new leader
+- Choose follower with highest offset (most up-to-date)
+- Example: Follower 1 has offset 1000, Follower 2 has offset 999
+- Elect Follower 1 as new leader
+
+STEP 3: Update metadata
+- Zookeeper updates partition metadata
+- Producers/consumers fetch new leader info
+- Start sending to new leader (Broker 2)
+
+STEP 4: Old leader recovers
+- Old leader becomes follower
+- Truncates log to match new leader
+- Starts replicating from new leader
+
+LATENCY: 10-30 seconds (detection + election + metadata update)
+
+
+CHALLENGE 3: Split-brain problem
+
+PROBLEM: Network partition causes two leaders
+- Broker 1 thinks it's leader
+- Broker 2 also thinks it's leader
+- Both accept writes → data divergence!
+
+SOLUTION: Epoch number (generation)
+- Each leader has epoch number
+- Increment epoch on each election
+- Reject writes from old epoch
+
+IMPLEMENTATION:
+```
+class Partition:
+    leader_epoch = 0
+
+    def write(message, epoch):
+        if epoch < self.leader_epoch:
+            reject("Stale leader")
+
+        append(message)
+```
+
+TRADE-OFF:
+- ✅ Prevents split-brain
+- ❌ Requires coordination (Zookeeper)
+
+
+================================================================================
+DEEP DIVE 3: EXACTLY-ONCE SEMANTICS
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: Prevent duplicate processing
+
+SCENARIO:
+1. Consumer reads message (offset 100)
+2. Consumer processes message
+3. Consumer crashes before committing offset
+4. Consumer restarts, reads message again (offset 100)
+5. Message processed twice! (duplicate)
+
+DELIVERY GUARANTEES:
+
+AT-MOST-ONCE (may lose messages):
+- Commit offset before processing
+- If crash during processing → message lost
+- Use case: Metrics (acceptable to lose some data)
+
+AT-LEAST-ONCE (may duplicate):
+- Commit offset after processing
+- If crash during processing → message reprocessed
+- Use case: Most systems (handle duplicates in application)
+
+EXACTLY-ONCE (no loss, no duplicates) ⭐ HARDEST:
+- Requires idempotent processing + transactional commits
+- Use case: Financial systems, billing
+
+
+SOLUTION 1: Idempotent Processing
+- Make processing idempotent (safe to process twice)
+- Example: "Set balance = 100" (idempotent) vs "Add 10 to balance" (not idempotent)
+
+IMPLEMENTATION:
+```
+// Store processed message IDs
+processed_ids = Set()
+
+function processMessage(message):
+    if message.id in processed_ids:
+        return  // Already processed, skip
+
+    // Process message
+    updateDatabase(message)
+
+    // Mark as processed
+    processed_ids.add(message.id)
+```
+
+TRADE-OFF:
+- ✅ Simple
+- ❌ Requires storing all message IDs (memory intensive)
+
+
+SOLUTION 2: Transactional Commits (Kafka Transactions)
+- Atomically commit offset + database update
+- Either both succeed or both fail
+
+IMPLEMENTATION:
+```
+transaction.begin()
+try:
+    // Process message
+    updateDatabase(message)
+
+    // Commit offset
+    commitOffset(message.offset)
+
+    transaction.commit()
+catch:
+    transaction.rollback()
+```
+
+TRADE-OFF:
+- ✅ True exactly-once
+- ❌ Requires transactional database
+- ❌ Higher latency (2-phase commit)
+
+
+SOLUTION 3: Deduplication Window
+- Store message IDs for last N minutes
+- Deduplicate within window
+- Accept duplicates outside window
+
+IMPLEMENTATION:
+```
+// Store message IDs with timestamp
+processed_ids = Map<message_id, timestamp>
+
+function processMessage(message):
+    // Clean old entries (older than 5 minutes)
+    cleanOldEntries(now() - 5_minutes)
+
+    if message.id in processed_ids:
+        return  // Duplicate within window
+
+    // Process message
+    updateDatabase(message)
+
+    // Mark as processed
+    processed_ids[message.id] = now()
+```
+
+TRADE-OFF:
+- ✅ Bounded memory
+- ❌ May have duplicates outside window (rare)
+
+
+OUR CHOICE: Idempotent processing + deduplication window
+- Make processing idempotent where possible
+- Use deduplication window (5 minutes)
+- For critical data: Use Kafka transactions
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+📌 PRODUCE FLOW
+1. Producer creates message (key, value, timestamp)
+2. Producer determines partition: hash(key) % num_partitions
+3. Producer sends to leader broker
+4. Leader appends to log file
+5. Leader replicates to followers
+6. Leader ACKs producer (after acks=all replicas confirm)
+
+📌 CONSUME FLOW
+1. Consumer joins consumer group
+2. Coordinator assigns partitions to consumer
+3. Consumer fetches messages from leader (batch of 100)
+4. Consumer processes messages
+5. Consumer commits offset (async, every 5 seconds)
+
+📌 REBALANCE FLOW (consumer joins/leaves)
+1. Consumer sends heartbeat to coordinator
+2. Coordinator detects new consumer / dead consumer
+3. Coordinator triggers rebalance
+4. Pause all consumers
+5. Reassign partitions (round-robin)
+6. Resume consumers with new assignments
+
+
+================================================================================
+STORAGE FORMAT
+================================================================================
+
+PARTITION LOG FILE:
+```
+/data/topic-name/partition-0/
+  00000000000000000000.log  (offset 0 - 1M)
+  00000000000001000000.log  (offset 1M - 2M)
+  00000000000002000000.log  (offset 2M - 3M)
+  00000000000002500000.index (index for fast lookup)
+```
+
+MESSAGE FORMAT (on disk):
+```
+[offset: 8 bytes]
+[size: 4 bytes]
+[crc: 4 bytes]
+[magic: 1 byte]
+[attributes: 1 byte]
+[timestamp: 8 bytes]
+[key_size: 4 bytes]
+[key: variable]
+[value_size: 4 bytes]
+[value: variable]
+```
+
+
+================================================================================
+TRADE-OFFS & DESIGN DECISIONS
+================================================================================
+
+1. PULL vs PUSH (for consumers)
+   ✅ Chosen: Pull (consumers fetch from brokers)
+   - Reason: Consumers control rate, backpressure
+   - Trade-off: RabbitMQ uses push (simpler, but can overwhelm consumers)
+
+2. ZOOKEEPER vs RAFT (for coordination)
+   ✅ Chosen: Raft (KRaft mode in Kafka 3.0+)
+   - Reason: Simpler, one less dependency
+   - Trade-off: Zookeeper is battle-tested
+
+3. REPLICATION FACTOR
+   ✅ Chosen: 3 (1 leader + 2 followers)
+   - Reason: Balance durability vs cost
+   - Trade-off: Higher replication = more storage, better durability
+
+4. RETENTION POLICY
+   ✅ Chosen: Time-based (7 days) + size-based (1 TB per partition)
+   - Reason: Predictable storage costs
+   - Trade-off: Log compaction for infinite retention (Kafka supports both)
+
+
+================================================================================
+MONITORING & CAPACITY
+================================================================================
+
+KEY METRICS:
+- Messages/sec (produce, consume)
+- Latency (produce p99, consume p99)
+- Lag (consumer offset - latest offset)
+- Under-replicated partitions
+- Leader election rate
+
+COST (for 10M msg/sec):
+- Brokers: 360 × $500/month = $180K/month
+- Storage: 1.8 PB × $0.02/GB = $36K/month
+- Network: 640 Gbps × $0.01/GB = $50K/month
+- Total: ~$266K/month
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. PRODUCE MESSAGE
+POST /api/topics/{topic}/messages
+{"key": "user_123", "value": {"event": "user_created"}, "partition": 0}
+Response (201): {"offset": 12345, "partition": 0}
+
+2. CONSUME MESSAGES
+GET /api/topics/{topic}/messages?partition=0&offset=12345&limit=100
+Response (200): {"messages": [...], "next_offset": 12445}
+
+3. CREATE TOPIC
+POST /api/topics
+{"name": "user_events", "partitions": 10, "replication_factor": 3}
+Response (201): {"topic": "user_events"}
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request, 404 Topic Not Found
+
+INTERVIEW Q&A:
+Q: How does Kafka guarantee ordering?
+A: Within a partition only (not across partitions)
+
+Q: What is a consumer group?
+A: Group of consumers that share work (each partition consumed by one consumer)
+
+Q: What API endpoints?
+A: POST /api/topics/{topic}/messages, GET /api/topics/{topic}/messages, POST /api/topics
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+

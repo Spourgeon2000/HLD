@@ -1,0 +1,980 @@
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+Design a system which would send an update file (whenever available) to a rover on Mars.
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS (FRS)
+================================================================================
+
+1. FILE UPLOAD & MANAGEMENT
+   - System should accept update files from authorized users/systems
+   - System should validate file format, size, and integrity (checksum/hash)
+   - System should support file versioning (multiple versions of same update)
+   - System should allow assigning priority levels to files (Critical, High, Medium, Low)
+   - System should store file metadata (name, size, version, upload timestamp, uploader)
+
+2. ROVER MANAGEMENT
+   - System should support multiple rovers (each with unique identifier)
+   - System should maintain rover registry (rover ID, name, current location, status)
+   - System should track rover connectivity status (Online, Offline, Last Contact Time)
+   - System should allow associating files with specific rovers
+
+3. FILE TRANSMISSION
+   - System should queue files for transmission to designated rover
+   - System should break large files into chunks for transmission
+   - System should transmit files over available communication channel
+   - System should implement retry mechanism for failed transmissions (with exponential backoff)
+   - System should handle transmission based on priority (critical files first)
+   - System should pause/resume transmission if connection is lost
+
+4. STATUS TRACKING & MONITORING
+   - System should track file status with following states:
+     * UPLOADED - File uploaded to system
+     * QUEUED - File queued for transmission
+     * IN_PROGRESS - File transmission in progress
+     * SENT - File fully transmitted
+     * ACKNOWLEDGED - Rover confirmed receipt
+     * FAILED - Transmission failed
+     * CANCELLED - Transmission cancelled
+   - System should update status in real-time
+   - System should track transmission progress (% completed, chunks sent/total)
+   - System should store transmission history (all status changes with timestamps)
+
+5. ACKNOWLEDGMENT & VERIFICATION
+   - System should receive acknowledgment from rover upon successful receipt
+   - System should verify file integrity on rover side (checksum validation)
+   - System should mark transmission as complete only after rover acknowledgment
+   - System should trigger alerts if acknowledgment not received within timeout
+
+6. QUERY & REPORTING
+   - System should allow querying file status by file ID, rover ID, date range
+   - System should provide dashboard showing:
+     * Active transmissions
+     * Queued files
+     * Failed transmissions
+     * Rover status
+   - System should generate reports on transmission success/failure rates
+
+7. ERROR HANDLING & NOTIFICATIONS
+   - System should retry failed transmissions (configurable retry count)
+   - System should notify administrators on critical failures
+   - System should log all errors with detailed context
+   - System should provide manual retry option for failed transmissions
+
+8. CANCELLATION & ROLLBACK
+   - System should allow cancelling queued or in-progress transmissions
+   - System should support rollback commands to rover (if needed)
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS (NFRs)
+================================================================================
+
+1. AVAILABILITY
+   - System should have 99.9% uptime (max 8.76 hours downtime per year)
+   - System should have no single point of failure
+   - System should support graceful degradation during partial outages
+
+2. SCALABILITY
+   - System should handle up to 100 files per day
+   - System should support files up to 10 GB in size
+   - System should support at least 50 concurrent rovers
+   - System should handle 1000+ file status queries per minute
+
+3. PERFORMANCE
+   - File upload to system should complete within 30 seconds (for files < 1GB)
+   - Status queries should return results within 500ms
+   - Dashboard should load within 2 seconds
+   - Note: Mars transmission latency (4-24 minutes) is external constraint, not system latency
+
+4. DURABILITY & DATA RETENTION
+   - File metadata and transmission history should be retained for 10 years
+   - System should maintain 3 copies of data (primary + 2 replicas)
+   - System should perform automated backups daily
+   - Backup retention: 30 days
+
+5. RELIABILITY
+   - File transmission success rate should be > 99% (excluding Mars communication failures)
+   - Data corruption rate should be < 0.01%
+   - System should guarantee exactly-once delivery (no duplicate transmissions)
+
+6. SECURITY
+   - System should authenticate all users (OAuth 2.0 or similar)
+   - System should authorize file uploads based on user roles
+   - System should encrypt files at rest (AES-256)
+   - System should encrypt files in transit (TLS 1.3)
+   - System should maintain audit logs of all operations (immutable)
+
+7. CONSISTENCY
+   - File status updates should be strongly consistent
+   - System should handle concurrent updates to same file gracefully
+   - Rover registry should be eventually consistent (acceptable lag: < 5 seconds)
+
+8. MONITORING & OBSERVABILITY
+   - System should expose metrics (transmission rate, success/failure rate, queue depth)
+   - System should provide centralized logging (all components)
+   - System should send alerts for:
+     * Transmission failures after all retries exhausted
+     * Rover offline for > 24 hours
+     * System errors/exceptions
+     * Storage capacity > 80%
+   - System should maintain SLA dashboard
+
+9. DISASTER RECOVERY
+   - Recovery Time Objective (RTO): 4 hours
+   - Recovery Point Objective (RPO): 1 hour (max data loss)
+   - System should have automated failover to backup region
+
+10. MAINTAINABILITY
+    - System should be modular and follow microservices architecture
+    - System should have comprehensive API documentation
+    - System should support zero-downtime deployments
+    - Code should have > 80% test coverage
+
+11. COMPLIANCE
+    - System should comply with space mission data handling standards
+    - System should maintain tamper-proof audit trails
+    - System should support data export for compliance reporting
+
+================================================================================
+HIGH-LEVEL DESIGN (HLD)
+================================================================================
+
+ARCHITECTURE OVERVIEW
+---------------------
+Microservices-based architecture with the following components:
+- API Gateway (Entry point)
+- File Service (File management)
+- Transmission Service (Queue management & orchestration)
+- Rover Service (Communication with Mars rovers)
+- Acknowledgment Service (Handle rover callbacks)
+- Query Service (Status queries & reporting)
+- Notification Service (Alerts & notifications)
+- Scheduler Service (Retry & health checks)
+- Monitoring & Logging Infrastructure
+
+
+COMPONENT DETAILS
+------------------
+
+1. API GATEWAY
+   Purpose: Entry point for all client requests
+   Responsibilities:
+   - Route requests to appropriate services
+   - Authentication (OAuth 2.0 / JWT validation)
+   - Rate limiting (prevent abuse)
+   - TLS termination
+   - Request/Response logging
+   Technology: AWS API Gateway / Kong / Nginx
+   Connects to: File Service, Query Service
+
+
+2. FILE SERVICE
+   Purpose: Handle file upload, validation, and metadata management
+   Responsibilities:
+   - Accept file uploads from users (multipart upload for large files)
+   - Validate file format, size (max 10GB), integrity
+   - Calculate checksum (SHA-256)
+   - Store file in S3 (encrypted at rest - AES-256)
+   - Store file metadata in FileMetaDB
+   - Assign priority based on user input or business rules
+   - Publish file upload event to Transmission Service
+   - Support file versioning
+   - Provide pre-signed URLs for large file uploads
+
+   Technology: Java/Python microservice
+   Databases:
+   - FileMetaDB (PostgreSQL) - stores file metadata
+   - S3 - stores actual file data
+   APIs:
+   - POST /files/upload - Upload file
+   - GET /files/{fileId} - Get file metadata
+   - PUT /files/{fileId}/priority - Update priority
+   - DELETE /files/{fileId} - Cancel/delete file
+
+
+3. TRANSMISSION SERVICE
+   Purpose: Orchestrate file transmission to rovers
+   Responsibilities:
+   - Receive file upload events from File Service
+   - Validate rover availability
+   - Break file into chunks (1MB each) - metadata only, not actual chunking
+   - Create transmission job in TransmissionDB
+   - Publish transmission tasks to priority queues (SQS)
+   - Track transmission progress
+   - Handle transmission lifecycle (queue → in-progress → sent → acknowledged)
+
+   Technology: Java/Python microservice
+   Databases:
+   - TransmissionDB (PostgreSQL) - stores transmission jobs, chunk metadata, status
+   Queues:
+   - High Priority Queue (SQS FIFO)
+   - Medium Priority Queue (SQS FIFO)
+   - Low Priority Queue (SQS FIFO)
+   - Dead Letter Queue (DLQ) - for failed messages
+
+   Message Format in Queue:
+   {
+     "transmissionId": "uuid",
+     "fileId": "uuid",
+     "roverId": "rover-123",
+     "chunkIndex": 0,
+     "totalChunks": 100,
+     "s3Key": "files/abc.bin",
+     "chunkOffset": 0,
+     "chunkSize": 1048576,
+     "checksum": "sha256-hash",
+     "priority": "HIGH",
+     "retryCount": 0
+   }
+
+
+4. ROVER SERVICE
+   Purpose: Send file chunks to Mars rovers
+   Responsibilities:
+   - Consume messages from priority queues (weighted: 10:5:1 ratio)
+   - Fetch chunk data from S3 based on offset and size
+   - Send chunk to rover via Mars Communication Protocol
+   - Handle transmission failures with exponential backoff
+   - Update chunk status in TransmissionDB
+   - Publish success/failure events
+   - Handle rover offline scenarios (requeue message)
+
+   Technology: Java/Python microservice (multiple instances for scalability)
+   Databases:
+   - TransmissionDB - update chunk status
+   - RoverDB (PostgreSQL) - read rover details
+   External:
+   - Mars Communication Gateway (NASA Deep Space Network API)
+
+   Retry Strategy:
+   - Attempt 1: Immediate
+   - Attempt 2: 1 minute delay
+   - Attempt 3: 5 minutes delay
+   - Attempt 4: 15 minutes delay
+   - Attempt 5: 1 hour delay
+   - After 5 attempts: Move to DLQ, trigger alert
+
+
+5. ACKNOWLEDGMENT SERVICE
+   Purpose: Handle callbacks from rovers
+   Responsibilities:
+   - Expose callback endpoint for rovers
+   - Receive acknowledgment for received chunks
+   - Verify checksum from rover
+   - Update transmission status in TransmissionDB
+   - Mark file as ACKNOWLEDGED when all chunks confirmed
+   - Trigger notifications on completion
+   - Store acknowledgment in AuditLogDB
+
+   Technology: Java/Python microservice
+   Databases:
+   - TransmissionDB - update status
+   - AuditLogDB (PostgreSQL/DynamoDB) - immutable audit logs
+   APIs:
+   - POST /callback/chunk-ack - Rover acknowledges chunk receipt
+   - POST /callback/file-complete - Rover confirms complete file assembly
+
+
+6. QUERY SERVICE
+   Purpose: Handle status queries and reporting
+   Responsibilities:
+   - Provide APIs for querying file/transmission status
+   - Generate dashboard data (active transmissions, queue depth, etc.)
+   - Generate reports (success/failure rates, historical data)
+   - Cache frequently accessed data (Redis)
+   - Support filtering by fileId, roverId, date range, status
+
+   Technology: Java/Python microservice
+   Databases:
+   - FileMetaDB (read replica) - file metadata
+   - TransmissionDB (read replica) - transmission data
+   - RoverDB (read replica) - rover data
+   Cache:
+   - Redis - cache status queries, dashboard data (TTL: 30 seconds)
+   APIs:
+   - GET /status/file/{fileId}
+   - GET /status/rover/{roverId}
+   - GET /dashboard
+   - GET /reports/transmission-stats
+
+
+7. NOTIFICATION SERVICE
+   Purpose: Send alerts and notifications
+   Responsibilities:
+   - Subscribe to failure events from Rover Service
+   - Send email/SMS/Slack alerts to administrators
+   - Track notification delivery status
+   - Support notification templates
+   - Rate limit notifications (avoid alert fatigue)
+
+   Technology: Java/Python microservice
+   External:
+   - SNS/SES (AWS) or SendGrid for email
+   - PagerDuty for critical alerts
+   Events:
+   - Transmission failed after all retries
+   - Rover offline > 24 hours
+   - Storage capacity > 80%
+   - System errors/exceptions
+
+
+8. SCHEDULER SERVICE
+   Purpose: Run periodic jobs
+   Responsibilities:
+   - Retry failed transmissions (check DLQ every 5 minutes)
+   - Update rover connectivity status (every 5 minutes based on last contact)
+   - Clean up old data (archive transmissions > 10 years)
+   - Generate daily reports
+   - Health checks for all services
+
+   Technology: Cron jobs / AWS Lambda with EventBridge / Kubernetes CronJobs
+   Databases:
+   - TransmissionDB - retry failed transmissions
+   - RoverDB - update rover status
+
+
+9. ROVER REGISTRY SERVICE
+   Purpose: Manage rover information
+   Responsibilities:
+   - CRUD operations for rovers
+   - Track rover metadata (id, name, location, capabilities)
+   - Track last contact time
+   - Update connectivity status (Online/Offline)
+
+   Technology: Java/Python microservice
+   Databases:
+   - RoverDB (PostgreSQL)
+   APIs:
+   - POST /rovers - Register new rover
+   - GET /rovers/{roverId}
+   - PUT /rovers/{roverId}/status
+   - GET /rovers - List all rovers
+
+
+
+DATABASE DESIGN
+----------------
+
+1. FileMetaDB (PostgreSQL - ACID compliance for metadata)
+
+   Table: files
+   - file_id (UUID, PK)
+   - file_name (VARCHAR)
+   - file_size (BIGINT)
+   - file_version (VARCHAR)
+   - checksum (VARCHAR)
+   - priority (ENUM: CRITICAL, HIGH, MEDIUM, LOW)
+   - uploaded_by (VARCHAR)
+   - uploaded_at (TIMESTAMP)
+   - s3_key (VARCHAR)
+   - status (ENUM: UPLOADED, QUEUED, IN_PROGRESS, SENT, ACKNOWLEDGED, FAILED, CANCELLED)
+   - created_at (TIMESTAMP)
+   - updated_at (TIMESTAMP)
+
+   Indexes:
+   - PRIMARY KEY (file_id)
+   - INDEX on (status, priority, created_at) - for queue processing
+   - INDEX on (uploaded_at) - for reporting
+
+
+2. TransmissionDB (PostgreSQL - Strong consistency for transmission tracking)
+
+   Table: transmissions
+   - transmission_id (UUID, PK)
+   - file_id (UUID, FK → files.file_id)
+   - rover_id (VARCHAR, FK → rovers.rover_id)
+   - total_chunks (INT)
+   - chunks_sent (INT)
+   - chunks_acknowledged (INT)
+   - status (ENUM: QUEUED, IN_PROGRESS, SENT, ACKNOWLEDGED, FAILED, CANCELLED)
+   - started_at (TIMESTAMP)
+   - completed_at (TIMESTAMP)
+   - created_at (TIMESTAMP)
+   - updated_at (TIMESTAMP)
+
+   Table: chunks
+   - chunk_id (UUID, PK)
+   - transmission_id (UUID, FK → transmissions.transmission_id)
+   - chunk_index (INT)
+   - chunk_offset (BIGINT)
+   - chunk_size (INT)
+   - checksum (VARCHAR)
+   - status (ENUM: PENDING, QUEUED, SENDING, SENT, ACKNOWLEDGED, FAILED)
+   - retry_count (INT)
+   - last_retry_at (TIMESTAMP)
+   - sent_at (TIMESTAMP)
+   - acknowledged_at (TIMESTAMP)
+   - error_message (TEXT)
+   - created_at (TIMESTAMP)
+   - updated_at (TIMESTAMP)
+
+   Table: transmission_history
+   - history_id (UUID, PK)
+   - transmission_id (UUID, FK)
+   - from_status (VARCHAR)
+   - to_status (VARCHAR)
+   - changed_at (TIMESTAMP)
+   - changed_by (VARCHAR)
+   - notes (TEXT)
+
+   Indexes:
+   - PRIMARY KEY (transmission_id)
+   - INDEX on (file_id, rover_id)
+   - INDEX on (status, created_at)
+   - INDEX on chunks (transmission_id, chunk_index)
+   - INDEX on chunks (status, retry_count) - for retry processing
+
+
+3. RoverDB (PostgreSQL)
+
+   Table: rovers
+   - rover_id (VARCHAR, PK)
+   - rover_name (VARCHAR)
+   - location (VARCHAR)
+   - status (ENUM: ONLINE, OFFLINE, MAINTENANCE)
+   - last_contact_at (TIMESTAMP)
+   - capabilities (JSONB) - e.g., {"max_chunk_size": 1048576}
+   - created_at (TIMESTAMP)
+   - updated_at (TIMESTAMP)
+
+   Table: rover_health
+   - health_id (UUID, PK)
+   - rover_id (VARCHAR, FK → rovers.rover_id)
+   - checked_at (TIMESTAMP)
+   - status (ENUM: ONLINE, OFFLINE)
+   - response_time_ms (INT)
+   - error_message (TEXT)
+
+   Indexes:
+   - PRIMARY KEY (rover_id)
+   - INDEX on (status, last_contact_at)
+
+
+4. AuditLogDB (PostgreSQL/DynamoDB - Immutable logs)
+
+   Table: audit_logs
+   - log_id (UUID, PK)
+   - event_type (VARCHAR) - e.g., FILE_UPLOADED, CHUNK_SENT, FILE_ACKNOWLEDGED
+   - entity_type (VARCHAR) - e.g., FILE, TRANSMISSION, ROVER
+   - entity_id (VARCHAR)
+   - user_id (VARCHAR)
+   - action (VARCHAR)
+   - timestamp (TIMESTAMP)
+   - ip_address (VARCHAR)
+   - metadata (JSONB)
+   - created_at (TIMESTAMP)
+
+   Indexes:
+   - PRIMARY KEY (log_id)
+   - INDEX on (entity_type, entity_id, timestamp)
+   - INDEX on (event_type, timestamp)
+
+   Note: This table is append-only (no updates/deletes)
+
+
+5. Cache Layer (Redis)
+
+   Keys:
+   - file:status:{fileId} → File status (TTL: 30s)
+   - rover:status:{roverId} → Rover status (TTL: 30s)
+   - dashboard:stats → Dashboard metrics (TTL: 30s)
+   - transmission:progress:{transmissionId} → Progress % (TTL: 60s)
+
+
+6. Object Storage (S3)
+
+   Buckets:
+   - mars-rover-files (encrypted, versioning enabled)
+     Structure: files/{fileId}/{version}/data.bin
+   - mars-rover-backups (for database backups)
+     Structure: backups/{db_name}/{date}/backup.sql
+
+   Lifecycle Policies:
+   - Transition to Glacier after 1 year (cost optimization)
+   - Delete after 10 years (compliance with retention policy)
+
+
+DATA FLOW DIAGRAMS
+-------------------
+
+FLOW 1: FILE UPLOAD & TRANSMISSION
+-----------------------------------
+1. User → API Gateway → File Service
+   - POST /files/upload with file data, roverId, priority
+
+2. File Service:
+   - Validates file (size, format)
+   - Calculates checksum (SHA-256)
+   - Uploads to S3 (multipart for large files)
+   - Stores metadata in FileMetaDB (status: UPLOADED)
+   - Publishes event to Transmission Service
+
+3. Transmission Service:
+   - Creates transmission record in TransmissionDB
+   - Calculates chunk metadata (100 chunks for 100MB file with 1MB chunks)
+   - Creates chunk records in TransmissionDB (status: PENDING)
+   - Publishes chunk messages to appropriate SQS queue based on priority
+   - Updates file status to QUEUED
+
+4. Rover Service (Consumer):
+   - Polls queues with weighted consumption (10 high : 5 medium : 1 low)
+   - Receives chunk message
+   - Updates chunk status to SENDING
+   - Fetches chunk data from S3 (using offset and size)
+   - Sends chunk to rover via Mars Communication Gateway
+   - On success: Updates chunk status to SENT
+   - On failure: Retries with exponential backoff, updates retry_count
+   - After max retries: Moves to DLQ, triggers alert
+
+5. Rover:
+   - Receives chunk
+   - Stores chunk locally
+   - Sends acknowledgment via callback
+
+6. Acknowledgment Service:
+   - Receives callback from rover
+   - Verifies checksum
+   - Updates chunk status to ACKNOWLEDGED
+   - If all chunks acknowledged: Updates transmission status to ACKNOWLEDGED
+   - Updates file status to ACKNOWLEDGED
+   - Logs to AuditLogDB
+   - Triggers success notification
+
+
+FLOW 2: STATUS QUERY
+---------------------
+1. User → API Gateway → Query Service
+   - GET /status/file/{fileId}
+
+2. Query Service:
+   - Checks Redis cache
+   - If cache miss: Queries FileMetaDB and TransmissionDB
+   - Calculates progress (chunks_acknowledged / total_chunks * 100)
+   - Caches result in Redis (TTL: 30s)
+   - Returns response:
+     {
+       "fileId": "uuid",
+       "fileName": "update-v2.bin",
+       "status": "IN_PROGRESS",
+       "progress": 45.5,
+       "totalChunks": 100,
+       "chunksSent": 50,
+       "chunksAcknowledged": 45,
+       "roverId": "rover-123",
+       "startedAt": "2026-01-30T10:00:00Z"
+     }
+
+
+FLOW 3: RETRY FAILED TRANSMISSIONS
+-----------------------------------
+1. Scheduler Service (runs every 5 minutes):
+   - Queries TransmissionDB for chunks with status=FAILED and retry_count < 5
+   - For each failed chunk:
+     - Checks if retry interval elapsed (exponential backoff)
+     - If yes: Republishes message to appropriate queue
+     - Increments retry_count
+
+2. Rover Service processes retry (same as normal flow)
+
+
+FLOW 4: ROVER HEALTH CHECK
+---------------------------
+1. Scheduler Service (runs every 5 minutes):
+   - Queries RoverDB for all rovers
+   - For each rover:
+     - Checks last_contact_at
+     - If last_contact_at > 24 hours ago:
+       - Updates rover status to OFFLINE
+       - Triggers alert via Notification Service
+     - Stores health check in rover_health table
+
+
+TECHNOLOGY STACK
+-----------------
+- Programming Language: Java (Spring Boot) or Python (FastAPI)
+- API Gateway: AWS API Gateway / Kong
+- Databases: PostgreSQL (RDS with Multi-AZ for HA)
+- Cache: Redis (ElastiCache with replication)
+- Message Queue: AWS SQS (FIFO queues)
+- Object Storage: AWS S3
+- Monitoring: Prometheus + Grafana / CloudWatch
+- Logging: ELK Stack (Elasticsearch, Logstash, Kibana) / CloudWatch Logs
+- Tracing: Jaeger / AWS X-Ray
+- Container Orchestration: Kubernetes (EKS) / ECS
+- CI/CD: Jenkins / GitHub Actions
+- Infrastructure as Code: Terraform / CloudFormation
+
+
+SCALABILITY & HIGH AVAILABILITY
+---------------------------------
+1. Horizontal Scaling:
+   - All services are stateless (can scale horizontally)
+   - Rover Service: Auto-scale based on queue depth (target: < 100 messages)
+   - Query Service: Auto-scale based on CPU/memory (target: < 70%)
+
+2. Database Scaling:
+   - Read Replicas for Query Service (reduce load on primary)
+   - Connection pooling (HikariCP)
+   - Partitioning for large tables (transmission_history by date)
+
+3. High Availability:
+   - Multi-AZ deployment for all services
+   - Database: Multi-AZ with automatic failover
+   - Redis: Cluster mode with replication
+   - SQS: Inherently distributed and highly available
+   - Load balancer health checks with auto-recovery
+
+4. Disaster Recovery:
+   - Automated daily backups to S3
+   - Cross-region replication for S3 buckets
+   - Database snapshots every 6 hours
+   - Automated failover to secondary region (RTO: 4 hours)
+
+
+SECURITY MEASURES
+------------------
+1. Authentication & Authorization:
+   - OAuth 2.0 / JWT tokens
+   - Role-based access control (RBAC)
+   - API keys for rover callbacks
+
+2. Encryption:
+   - TLS 1.3 for all API communication
+   - AES-256 for data at rest (S3, RDS)
+   - Encrypted SQS queues
+
+3. Network Security:
+   - VPC with private subnets for databases
+   - Security groups (least privilege)
+   - WAF for API Gateway (DDoS protection)
+
+4. Audit & Compliance:
+   - Immutable audit logs
+   - Regular security audits
+   - Compliance with space mission standards
+
+
+MONITORING & ALERTING
+-----------------------
+1. Metrics to Track:
+   - Queue depth (per priority)
+   - Transmission success/failure rate
+   - Average transmission time
+   - Rover online/offline count
+   - API latency (p50, p95, p99)
+   - Database connection pool usage
+   - Cache hit/miss ratio
+
+2. Alerts:
+   - Queue depth > 1000 (scaling needed)
+   - Transmission failure rate > 5%
+   - Rover offline > 24 hours
+   - API latency p99 > 2 seconds
+   - Database CPU > 80%
+   - Disk space > 80%
+
+3. Dashboards:
+   - Real-time transmission status
+   - Rover health overview
+   - System performance metrics
+   - Error rate trends
+
+
+COST OPTIMIZATION
+------------------
+1. S3 Lifecycle Policies:
+   - Move to Glacier after 1 year (90% cost reduction)
+   - Delete after 10 years
+
+2. Database Optimization:
+   - Archive old transmission_history to S3
+   - Use read replicas instead of scaling primary
+
+3. Compute Optimization:
+   - Auto-scaling (scale down during low traffic)
+   - Spot instances for non-critical workloads
+   - Reserved instances for baseline capacity
+
+4. Caching:
+   - Redis caching reduces database queries by ~80%
+
+
+
+================================================================================
+DESIGN SUMMARY & KEY DECISIONS
+================================================================================
+
+1. ARCHITECTURE PATTERN: Microservices
+   Why: Enables independent scaling, deployment, and fault isolation
+
+2. MESSAGE QUEUE: SQS with Priority Queues
+   Why: Decouples services, handles backpressure, supports priority-based processing
+   Key Decision: Don't send actual chunks to queue, only metadata (avoids 10K messages for 10GB file)
+
+3. DATABASE: PostgreSQL (ACID compliance)
+   Why: Strong consistency for transmission tracking, ACID guarantees for financial-grade reliability
+   Alternative considered: NoSQL (DynamoDB) - rejected due to need for complex queries and transactions
+
+4. CACHING: Redis
+   Why: Reduces database load for frequent status queries (1000+ queries/min requirement)
+
+5. STORAGE: S3
+   Why: Durable (99.999999999%), scalable, cost-effective with lifecycle policies
+
+6. CHUNKING STRATEGY: 1MB chunks
+   Why: Balance between transmission efficiency and retry overhead
+   - Too small (e.g., 100KB): Too many chunks, more overhead
+   - Too large (e.g., 10MB): Retry cost too high if chunk fails
+
+7. RETRY MECHANISM: Exponential backoff with DLQ
+   Why: Handles transient failures without overwhelming system
+   Max retries: 5 (total time: ~1.5 hours before giving up)
+
+8. EXACTLY-ONCE DELIVERY: Idempotency keys + FIFO queues
+   Why: Prevents duplicate transmissions (NFR requirement)
+   Implementation: Use transmissionId + chunkIndex as deduplication key
+
+9. ROVER HEALTH: Passive monitoring (based on last_contact_at)
+   Why: Active pinging to Mars is expensive (4-24 min latency)
+   Better: Update status when rover responds/times out
+
+10. SECURITY: Defense in depth
+    - API Gateway: Authentication, rate limiting
+    - Network: VPC, security groups
+    - Data: Encryption at rest and in transit
+    - Audit: Immutable logs for compliance
+
+
+================================================================================
+TRADE-OFFS & ALTERNATIVES CONSIDERED
+================================================================================
+
+1. CHUNKING APPROACH
+   ✅ Chosen: Store chunks metadata in DB, fetch from S3 on-demand
+   ❌ Rejected: Send actual chunks to SQS
+      - Problem: 10GB file = 10,000 messages (SQS limit: 256KB/message)
+      - Problem: High cost, queue pollution
+
+2. DATABASE CHOICE
+   ✅ Chosen: PostgreSQL (relational)
+   ❌ Rejected: DynamoDB (NoSQL)
+      - Pros of DynamoDB: Better scalability, lower latency
+      - Cons: Complex queries difficult, no transactions, eventual consistency
+      - Decision: ACID compliance more important than extreme scale
+
+3. SYNCHRONOUS vs ASYNCHRONOUS
+   ✅ Chosen: Asynchronous (queue-based)
+   ❌ Rejected: Synchronous (direct API calls)
+      - Problem: Mars latency (4-24 min) would block threads
+      - Problem: No backpressure handling
+
+4. MONOLITH vs MICROSERVICES
+   ✅ Chosen: Microservices
+   ❌ Rejected: Monolith
+      - Pros of Monolith: Simpler deployment, no network overhead
+      - Cons: Can't scale components independently, single point of failure
+      - Decision: NFR requires 99.9% availability, needs fault isolation
+
+5. ROVER HEALTH MONITORING
+   ✅ Chosen: Passive (update on response/timeout)
+   ❌ Rejected: Active polling (ping every 30s)
+      - Problem: Mars communication is expensive and slow
+      - Problem: Unnecessary load on Mars Communication Gateway
+
+
+================================================================================
+CAPACITY PLANNING & ESTIMATES
+================================================================================
+
+ASSUMPTIONS:
+- 100 files/day (NFR requirement)
+- Average file size: 1GB
+- Peak: 3x average = 300 files/day
+- 50 rovers (NFR requirement)
+
+STORAGE:
+- Daily: 100 files × 1GB = 100 GB/day
+- Yearly: 100 GB × 365 = 36.5 TB/year
+- 10 years (retention): 365 TB
+- With 3 replicas: 1,095 TB ≈ 1.1 PB
+- Cost (S3 Standard): $1,095,000/year
+- Cost (S3 Glacier after 1 year): ~$110,000/year (90% savings)
+
+DATABASE:
+- FileMetaDB: 100 files/day × 1KB/record × 365 days × 10 years = 365 MB (negligible)
+- TransmissionDB: 100 files/day × 1000 chunks/file × 1KB/chunk × 365 days × 10 years = 365 GB
+- RoverDB: 50 rovers × 10KB = 500 KB (negligible)
+- AuditLogDB: 100 files × 1000 chunks × 5 events/chunk × 1KB × 365 × 10 = 1.8 TB
+- Total: ~2.2 TB (PostgreSQL RDS: db.r5.xlarge sufficient)
+
+COMPUTE:
+- Rover Service instances: 10 (handle 100 files/day with 1000 chunks each)
+- Each instance: 2 vCPU, 4GB RAM
+- Auto-scale up to 30 instances during peak
+
+QUEUE:
+- Messages/day: 100 files × 1000 chunks = 100,000 messages
+- Peak: 300,000 messages/day
+- SQS cost: $0.40/million requests = negligible
+
+NETWORK:
+- Data transfer to Mars: 100 GB/day
+- Mars Communication Gateway cost: (depends on NASA pricing)
+
+
+================================================================================
+FAILURE SCENARIOS & HANDLING
+================================================================================
+
+1. SCENARIO: Rover Service crashes mid-transmission
+   Impact: Chunks in-flight are lost
+   Handling:
+   - SQS visibility timeout (30 min) ensures message returns to queue
+   - Rover Service restarts and picks up from queue
+   - Idempotency prevents duplicate sends
+
+2. SCENARIO: Database failure
+   Impact: Can't track transmission status
+   Handling:
+   - Multi-AZ deployment with automatic failover (RTO: 2 min)
+   - Read replicas for Query Service (continues to work)
+   - Transactions ensure no partial updates
+
+3. SCENARIO: S3 outage
+   Impact: Can't fetch chunks for transmission
+   Handling:
+   - Rover Service retries with exponential backoff
+   - After max retries, moves to DLQ
+   - Alert triggered for manual intervention
+
+4. SCENARIO: Mars Communication Gateway down
+   Impact: Can't send chunks to rover
+   Handling:
+   - Rover Service treats as transmission failure
+   - Exponential backoff retries
+   - Messages remain in queue until gateway recovers
+
+5. SCENARIO: Rover offline for extended period
+   Impact: Chunks can't be delivered
+   Handling:
+   - Messages remain in queue (SQS retention: 14 days)
+   - Alert triggered after 24 hours
+   - Manual decision: cancel or wait for rover to come online
+
+6. SCENARIO: Duplicate chunk sent (network retry)
+   Impact: Rover receives same chunk twice
+   Handling:
+   - Rover uses chunkIndex to detect duplicates
+   - Idempotency: Rover ignores duplicate, sends ACK anyway
+
+7. SCENARIO: Chunks arrive out of order
+   Impact: Rover can't assemble file sequentially
+   Handling:
+   - Each chunk has chunkIndex and offset
+   - Rover buffers chunks and assembles in correct order
+   - FIFO queues ensure ordering within same file
+
+
+================================================================================
+FUTURE ENHANCEMENTS
+================================================================================
+
+1. COMPRESSION
+   - Compress files before transmission (reduce bandwidth by 50-70%)
+   - Trade-off: CPU cost vs network cost
+
+2. DELTA UPDATES
+   - Send only changed parts of file (for updates)
+   - Requires version diffing algorithm
+
+3. MULTI-REGION DEPLOYMENT
+   - Deploy in multiple AWS regions for disaster recovery
+   - Active-active setup for better availability
+
+4. MACHINE LEARNING
+   - Predict optimal transmission times based on Mars orbit
+   - Predict failure patterns and proactively retry
+
+5. BATCH TRANSMISSION
+   - Group multiple small files into single transmission
+   - Reduce overhead for many small files
+
+6. ADAPTIVE CHUNKING
+   - Adjust chunk size based on network conditions
+   - Smaller chunks during poor connectivity
+
+7. PRIORITY PREEMPTION
+   - Allow critical files to preempt in-progress low-priority transmissions
+   - Requires pause/resume capability
+
+
+================================================================================
+INTERVIEW TALKING POINTS
+================================================================================
+
+1. "Why microservices instead of monolith?"
+   → Fault isolation, independent scaling, 99.9% availability requirement
+
+2. "Why PostgreSQL instead of NoSQL?"
+   → Need ACID compliance, complex queries, strong consistency for transmission tracking
+
+3. "How do you handle 10GB files?"
+   → Chunking (1MB), multipart upload to S3, stream processing
+
+4. "How do you ensure exactly-once delivery?"
+   → FIFO queues with deduplication, idempotency keys, database transactions
+
+5. "What if rover is offline?"
+   → Messages stay in queue (14 days retention), alert after 24 hours, manual decision
+
+6. "How do you handle Mars communication latency (4-24 min)?"
+   → Asynchronous processing, queue-based, don't block on responses
+
+7. "How do you scale for 1000 files/day?"
+   → Horizontal scaling of Rover Service, auto-scaling based on queue depth
+
+8. "What's your retry strategy?"
+   → Exponential backoff (5 attempts over ~1.5 hours), then DLQ + alert
+
+9. "How do you monitor the system?"
+   → Prometheus metrics, CloudWatch logs, Grafana dashboards, PagerDuty alerts
+
+10. "What's the most critical component?"
+    → TransmissionDB (tracks state), hence Multi-AZ with automatic failover
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. SEND COMMAND TO ROVER
+POST /api/rovers/{rover_id}/commands
+{"command": "MOVE_FORWARD", "distance": 10, "priority": "high"}
+Response (202): {"command_id": "cmd_123", "status": "queued", "estimated_execution": "2024-01-01T10:05:00Z"}
+
+2. GET COMMAND STATUS
+GET /api/commands/cmd_123
+Response (200): {"command_id": "cmd_123", "status": "completed", "result": "success"}
+
+3. GET ROVER STATUS
+GET /api/rovers/{rover_id}/status
+Response (200): {"rover_id": "rover_1", "position": {"x": 100, "y": 200}, "battery": 85, "last_contact": "2024-01-01T10:00:00Z"}
+
+HTTP STATUS CODES:
+200 OK, 202 Accepted (queued), 404 Not Found, 503 Service Unavailable (rover offline)
+
+INTERVIEW Q&A:
+Q: How do you handle communication delay?
+A: Queue commands, retry with exponential backoff, store state in database
+
+Q: What if rover is offline?
+A: Queue commands, execute when rover comes online
+
+Q: What API endpoints?
+A: POST /api/rovers/:id/commands, GET /api/commands/:id, GET /api/rovers/:id/status
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================

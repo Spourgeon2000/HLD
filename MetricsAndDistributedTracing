@@ -1,0 +1,834 @@
+================================================================================
+METRICS + DISTRIBUTED TRACING SYSTEM
+================================================================================
+🔴 LEVEL 4 - GOOGLE/UBER HARD (High cardinality, sampling, tail latency)
+
+📋 1-HOUR INTERVIEW TIMELINE
+================================================================================
+0-2 min   | Requirements Clarification
+2-4 min   | Functional Requirements (Metrics, Traces, Logs)
+4-6 min   | Non-Functional Requirements (Scale, Latency, Retention)
+6-25 min  | Architecture Diagram ⭐ MOST IMPORTANT!
+25-35 min | Deep Dive: High Cardinality Problem
+35-45 min | Deep Dive: Sampling Strategies
+45-50 min | Deep Dive: Tail Latency Analysis
+50-55 min | Data Flows (Metric ingestion, Trace collection)
+55-60 min | Trade-offs & Monitoring
+
+================================================================================
+PROBLEM STATEMENT
+================================================================================
+
+SCENARIO: Build observability platform for microservices (like Datadog/New Relic)
+- 1000+ microservices generating metrics, traces, logs
+- Need to debug production issues in real-time
+- Find slow requests across distributed system
+- Alert on anomalies (CPU spike, error rate increase)
+
+REAL-WORLD EXAMPLES:
+- Datadog: Metrics + APM + Logs
+- New Relic: Application Performance Monitoring
+- Prometheus + Jaeger: Open-source observability stack
+- AWS CloudWatch + X-Ray: AWS native observability
+
+KEY CHALLENGES:
+1. HIGH CARDINALITY: Millions of unique metric combinations (service × endpoint × status)
+2. SCALE: 10M metrics/sec, 100K traces/sec
+3. SAMPLING: Can't store every trace (too expensive)
+4. TAIL LATENCY: Find the slowest 1% of requests
+5. CORRELATION: Link metrics → traces → logs for same request
+
+
+================================================================================
+FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. METRICS COLLECTION ⭐ CORE
+   - Time-series data (CPU, memory, request count, latency)
+   - Support counters, gauges, histograms
+   - 1-second granularity
+   - 10M data points/sec
+
+2. DISTRIBUTED TRACING
+   - Track request across multiple services
+   - Capture spans (service A → service B → service C)
+   - Show latency breakdown per service
+   - 100K traces/sec
+
+3. QUERYING & VISUALIZATION
+   - Query metrics: "Show p99 latency for service X"
+   - Query traces: "Show all traces with latency > 1 second"
+   - Dashboards with graphs
+   - Sub-second query latency
+
+4. ALERTING
+   - Alert on threshold (CPU > 80%)
+   - Alert on anomaly (error rate 10x normal)
+   - Multi-channel (email, Slack, PagerDuty)
+   - <1 minute alert latency
+
+5. LOG AGGREGATION (Bonus)
+   - Collect logs from all services
+   - Full-text search
+   - Correlation with traces
+
+
+================================================================================
+NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+📌 INTERVIEW VERSION (Say this in 30 seconds)
+================================================================================
+
+1. SCALE: 10M metrics/sec, 100K traces/sec, 1B logs/day
+2. LATENCY: <1 second for metric ingestion, <100ms for queries
+3. RETENTION: 15 days high-res, 1 year downsampled
+4. AVAILABILITY: 99.9% (can lose some data, not critical)
+5. CARDINALITY: Support 10M unique metric combinations
+6. SAMPLING: Intelligent sampling (keep errors, slow requests)
+7. COST: <$50K/month for 1000 services
+
+
+================================================================================
+CAPACITY ESTIMATION
+================================================================================
+
+ASSUMPTIONS:
+- 1000 microservices
+- Each service emits 100 metrics/sec (CPU, memory, request count, etc.)
+- Each service handles 100 requests/sec
+- 1% of requests traced (sampling)
+- Average trace has 5 spans (5 services in call chain)
+
+METRICS:
+- Total: 1000 services × 100 metrics/sec = 100K metrics/sec
+- Peak (3x): 300K metrics/sec
+- Per metric: 8 bytes (timestamp) + 8 bytes (value) + 100 bytes (tags) = 116 bytes
+- Storage: 100K × 116 bytes × 86400 sec/day = 1 TB/day
+- With compression (10x): 100 GB/day
+- 15 days retention: 1.5 TB
+- 1 year downsampled (1-minute granularity): 1.5 TB / 60 = 25 GB
+
+TRACES:
+- Total requests: 1000 services × 100 req/sec = 100K req/sec
+- Sampled (1%): 1K traces/sec
+- Spans: 1K traces × 5 spans = 5K spans/sec
+- Per span: 1 KB (service name, operation, tags, logs)
+- Storage: 5K × 1 KB × 86400 sec/day = 432 GB/day
+- 15 days retention: 6.5 TB
+
+TOTAL STORAGE: 1.5 TB (metrics) + 6.5 TB (traces) = 8 TB
+
+BANDWIDTH:
+- Ingestion: 100K metrics/sec × 116 bytes = 11.6 MB/sec = 93 Mbps
+- Traces: 5K spans/sec × 1 KB = 5 MB/sec = 40 Mbps
+- Total: 133 Mbps (very manageable)
+
+
+================================================================================
+ARCHITECTURE DIAGRAM
+================================================================================
+
+HIGH-LEVEL ARCHITECTURE:
+================================================================================
+
+┌─────────────────────────────────────────────────────────────────────┐
+│                        MICROSERVICES (1000+)                        │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐           │
+│  │ Service A│  │ Service B│  │ Service C│  │ Service D│  ...       │
+│  │          │  │          │  │          │  │          │            │
+│  │ +Agent   │  │ +Agent   │  │ +Agent   │  │ +Agent   │            │
+│  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘           │
+│       │             │             │             │                   │
+│       │ Metrics     │ Traces      │ Logs        │                  │
+│       │ (push)      │ (push)      │ (push)      │                  │
+└───────┼─────────────┼─────────────┼─────────────┼───────────────────┘
+        │             │             │             │
+        ▼             ▼             ▼             ▼
+
+
+
+================================================================================
+DEEP DIVE 1: HIGH CARDINALITY PROBLEM
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: Metrics with many unique tag combinations explode storage
+
+EXAMPLE:
+- Metric: http_requests_total
+- Tags: service, endpoint, method, status_code, region, user_id
+- Combinations: 100 services × 50 endpoints × 4 methods × 10 status × 3 regions
+  = 600,000 unique time series!
+- If user_id is included: 600K × 1M users = 600 BILLION time series! 💥
+
+WHY IT'S A PROBLEM:
+- Storage: Each time series needs index entry
+- Query: Must scan all matching time series
+- Memory: Prometheus keeps all active series in memory
+- Cost: $$$$ for storage and compute
+
+SOLUTION 1: Limit Cardinality ⭐ MOST COMMON
+- Don't use high-cardinality tags (user_id, request_id)
+- Use low-cardinality tags only (service, endpoint, status)
+- Enforce limits: Max 10 tags per metric, max 100 values per tag
+
+IMPLEMENTATION:
+```
+// Collector validates tags
+function validateMetric(metric):
+    if len(metric.tags) > 10:
+        reject("Too many tags")
+
+    for tag in metric.tags:
+        if tag.name in BANNED_TAGS:  // user_id, request_id, etc.
+            reject("High-cardinality tag not allowed")
+
+    if estimateCardinality(metric) > 1_000_000:
+        reject("Metric would create too many time series")
+```
+
+TRADE-OFF:
+- ✅ Keeps storage manageable
+- ❌ Can't track per-user metrics (use logs/traces instead)
+
+
+SOLUTION 2: Sampling for High-Cardinality Metrics
+- Allow high-cardinality tags but sample aggressively
+- Example: Track 1% of user_id values
+- Use consistent hashing to sample same users
+
+IMPLEMENTATION:
+```
+function shouldSample(metric):
+    if hasHighCardinalityTag(metric):
+        hash = consistentHash(metric.highCardinalityValue)
+        return hash % 100 < 1  // 1% sampling
+    return true  // Always keep low-cardinality metrics
+```
+
+TRADE-OFF:
+- ✅ Can track high-cardinality data
+- ❌ Incomplete data (only 1% of users)
+
+
+SOLUTION 3: Aggregation at Source
+- Aggregate metrics before sending to backend
+- Example: Instead of per-user latency, send p50/p99/p999
+- Reduces cardinality from millions to single time series
+
+IMPLEMENTATION:
+```
+// Agent aggregates locally (1-minute window)
+function aggregateMetrics():
+    latencies = []
+    for request in last_minute:
+        latencies.append(request.latency)
+
+    send({
+        metric: "http_latency_p50",
+        value: percentile(latencies, 50),
+        tags: {service: "api", endpoint: "/users"}
+    })
+    send({
+        metric: "http_latency_p99",
+        value: percentile(latencies, 99),
+        tags: {service: "api", endpoint: "/users"}
+    })
+```
+
+TRADE-OFF:
+- ✅ Drastically reduces cardinality
+- ❌ Lose raw data (can't re-aggregate differently)
+
+
+OUR CHOICE: Hybrid approach
+- Limit cardinality for most metrics (Solution 1)
+- Sample high-cardinality metrics (Solution 2)
+- Pre-aggregate latency metrics (Solution 3)
+
+
+================================================================================
+DEEP DIVE 2: SAMPLING STRATEGIES
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: Can't store every trace (100K req/sec = 8.6B traces/day)
+
+NAIVE APPROACH: Random sampling (1%)
+- Problem: Miss important traces (errors, slow requests)
+- Result: Can't debug production issues
+
+SOLUTION 1: Head-based Sampling ⭐ MOST COMMON
+- Decide at start of trace whether to sample
+- Use trace_id to make consistent decision across services
+
+IMPLEMENTATION:
+```
+function shouldTrace(trace_id):
+    // Base sampling rate: 1%
+    if hash(trace_id) % 100 < 1:
+        return true
+    return false
+```
+
+TRADE-OFF:
+- ✅ Simple, consistent across services
+- ❌ Can't make intelligent decisions (don't know if request will be slow/error)
+
+
+SOLUTION 2: Tail-based Sampling ⭐ BETTER
+- Collect all spans in memory
+- After trace completes, decide whether to keep
+- Keep all errors, slow requests, random 1% of normal requests
+
+IMPLEMENTATION:
+```
+function shouldKeepTrace(trace):
+    // Always keep errors
+    if trace.hasError():
+        return true
+
+    // Always keep slow requests (p99)
+    if trace.duration > P99_THRESHOLD:
+        return true
+
+    // Keep 1% of normal requests
+    if hash(trace.trace_id) % 100 < 1:
+        return true
+
+    return false
+```
+
+TRADE-OFF:
+- ✅ Intelligent sampling (keep important traces)
+- ❌ Requires buffering all spans (memory intensive)
+- ❌ Delay before decision (can't stream to storage)
+
+
+SOLUTION 3: Adaptive Sampling
+- Adjust sampling rate based on traffic
+- High traffic → lower sampling rate
+- Low traffic → higher sampling rate
+- Goal: Keep total traces/sec constant
+
+IMPLEMENTATION:
+```
+function getSamplingRate():
+    current_rps = getCurrentRequestsPerSecond()
+    target_traces_per_sec = 1000
+
+    sampling_rate = target_traces_per_sec / current_rps
+    return min(sampling_rate, 1.0)  // Cap at 100%
+```
+
+TRADE-OFF:
+- ✅ Constant cost regardless of traffic
+- ❌ Lower sampling during high traffic (might miss issues)
+
+
+SOLUTION 4: Priority Sampling
+- Assign priority to each trace
+- High priority: Errors, slow requests, specific endpoints
+- Low priority: Fast, successful requests
+- Sample based on priority
+
+IMPLEMENTATION:
+```
+function getPriority(trace):
+    priority = 0
+
+    if trace.hasError():
+        priority += 100
+    if trace.duration > P99_THRESHOLD:
+        priority += 50
+    if trace.endpoint in CRITICAL_ENDPOINTS:
+        priority += 25
+
+    return priority
+
+function shouldKeepTrace(trace):
+    priority = getPriority(trace)
+    threshold = calculateThreshold()  // Adjust based on traffic
+    return priority > threshold
+```
+
+TRADE-OFF:
+- ✅ Keep most important traces
+- ✅ Flexible (can adjust priorities)
+- ❌ Complex to tune
+
+
+OUR CHOICE: Tail-based sampling with priority
+- Buffer spans for 10 seconds
+- Keep all errors and slow requests
+- Sample 1% of normal requests
+- If buffer full, drop lowest priority traces
+
+
+================================================================================
+DEEP DIVE 3: TAIL LATENCY ANALYSIS
+================================================================================
+
+📌 CRITICAL FOR GOOGLE/UBER INTERVIEWS
+================================================================================
+
+PROBLEM: Average latency looks good, but p99 is terrible
+
+EXAMPLE:
+- Average latency: 50ms (looks great!)
+- p50 latency: 40ms
+- p99 latency: 5000ms (terrible!)
+- 1% of users have horrible experience
+
+WHY IT MATTERS:
+- At scale, p99 affects many users (1% of 1M users = 10K users)
+- Tail latency often indicates systemic issues
+- Google/Amazon obsess over p99/p999
+
+CHALLENGE 1: How to calculate percentiles efficiently?
+
+NAIVE APPROACH: Store all latencies, sort, calculate percentile
+- Problem: Can't store billions of latencies
+- Result: Out of memory
+
+SOLUTION: Histogram / T-Digest ⭐ STANDARD
+- Approximate percentiles with bounded memory
+- T-Digest: 100 bytes to track percentiles with <1% error
+
+IMPLEMENTATION:
+```
+// Use T-Digest (or HdrHistogram)
+tdigest = TDigest()
+
+for request in requests:
+    tdigest.add(request.latency)
+
+p50 = tdigest.percentile(50)
+p99 = tdigest.percentile(99)
+p999 = tdigest.percentile(99.9)
+```
+
+TRADE-OFF:
+- ✅ Constant memory (100 bytes)
+- ✅ Accurate enough (<1% error)
+- ❌ Approximate (not exact)
+
+
+CHALLENGE 2: How to find which service causes tail latency?
+
+APPROACH: Trace analysis
+- Look at traces with high latency (p99+)
+- Break down latency by service
+- Find bottleneck
+
+IMPLEMENTATION:
+```
+// Query: Find slow traces
+SELECT trace_id, duration
+FROM traces
+WHERE duration > P99_THRESHOLD
+ORDER BY duration DESC
+LIMIT 100
+
+// For each slow trace, analyze spans
+SELECT service, AVG(duration), MAX(duration)
+FROM spans
+WHERE trace_id IN (slow_traces)
+GROUP BY service
+ORDER BY MAX(duration) DESC
+```
+
+RESULT:
+- Service A: avg 50ms, max 100ms (not the problem)
+- Service B: avg 100ms, max 5000ms (BOTTLENECK!)
+- Service C: avg 20ms, max 30ms (not the problem)
+
+
+CHALLENGE 3: How to alert on tail latency degradation?
+
+NAIVE APPROACH: Alert if p99 > threshold
+- Problem: p99 naturally varies (traffic patterns, time of day)
+- Result: Too many false alarms
+
+SOLUTION: Anomaly detection
+- Track historical p99 (last 7 days)
+- Alert if current p99 > 2x historical average
+- Use exponential smoothing to reduce noise
+
+IMPLEMENTATION:
+```
+function checkP99Anomaly():
+    current_p99 = getCurrentP99()
+    historical_p99 = getHistoricalP99(last_7_days)
+
+    if current_p99 > 2 * historical_p99:
+        alert("P99 latency anomaly detected!")
+```
+
+TRADE-OFF:
+- ✅ Fewer false alarms
+- ❌ Slower to detect gradual degradation
+
+
+OUR CHOICE: Hybrid approach
+- Track p50, p90, p99, p999 using T-Digest
+- Alert on absolute threshold (p99 > 1 second)
+- Alert on relative anomaly (p99 > 2x historical)
+- Use traces to debug root cause
+
+
+================================================================================
+DATA FLOWS
+================================================================================
+
+📌 METRIC INGESTION FLOW
+================================================================================
+
+STEP 1: Service emits metric
+- Application code: counter.increment("http_requests", tags={service: "api"})
+- Agent batches metrics (100 metrics or 1 second, whichever first)
+
+STEP 2: Agent sends to collector
+- HTTP POST /api/v1/metrics
+- Payload: [{metric: "http_requests", value: 1, tags: {...}, timestamp: ...}]
+- Compression: gzip (10x reduction)
+
+STEP 3: Collector validates & aggregates
+- Validate tags (check cardinality limits)
+- Aggregate metrics (sum counters, average gauges)
+- Publish to Kafka topic "metrics"
+
+STEP 4: Processor consumes from Kafka
+- Flink job reads from "metrics" topic
+- Downsample: 1-second → 1-minute → 1-hour
+- Write to Prometheus (time-series database)
+
+STEP 5: Query API serves requests
+- User queries: "Show http_requests for service=api"
+- Query Prometheus: SELECT sum(http_requests) WHERE service='api'
+- Return results to dashboard
+
+
+📌 TRACE COLLECTION FLOW
+================================================================================
+
+STEP 1: Service starts trace
+- Incoming request generates trace_id
+- Create root span with trace_id
+- Propagate trace_id to downstream services (via HTTP header)
+
+STEP 2: Each service creates span
+- Service A: span_id=1, parent_id=null, duration=100ms
+- Service B: span_id=2, parent_id=1, duration=50ms
+- Service C: span_id=3, parent_id=2, duration=20ms
+
+STEP 3: Agent sends spans to collector
+- Batch spans (100 spans or 1 second)
+- HTTP POST /api/v1/traces
+- Payload: [{trace_id, span_id, parent_id, service, duration, tags, logs}]
+
+STEP 4: Collector buffers spans
+- Buffer all spans for same trace_id (up to 10 seconds)
+- When trace complete, apply sampling decision
+- If keep: Publish to Kafka topic "traces"
+- If drop: Discard
+
+STEP 5: Processor indexes traces
+- Flink job reads from "traces" topic
+- Index by trace_id, service, duration, tags
+- Write to Cassandra (wide-column store)
+
+STEP 6: Query API serves trace queries
+- User queries: "Show traces with duration > 1 second"
+- Query Cassandra: SELECT * WHERE duration > 1000
+- Return trace tree (spans organized by parent_id)
+
+
+================================================================================
+DATABASE SCHEMA
+================================================================================
+
+METRICS (Prometheus / Time-Series DB):
+================================================================================
+
+Time series identified by: metric_name + tags
+
+Example:
+```
+http_requests_total{service="api", endpoint="/users", status="200"} 1000 @timestamp
+http_requests_total{service="api", endpoint="/users", status="500"} 10 @timestamp
+http_latency_p99{service="api", endpoint="/users"} 150 @timestamp
+```
+
+Storage format:
+- Metric name: String (indexed)
+- Tags: Map<String, String> (indexed)
+- Timestamp: Int64 (indexed)
+- Value: Float64
+
+
+TRACES (Cassandra / Wide-Column Store):
+================================================================================
+
+Table: spans
+```
+CREATE TABLE spans (
+    trace_id UUID,
+    span_id UUID,
+    parent_span_id UUID,
+    service VARCHAR,
+    operation VARCHAR,
+    start_time TIMESTAMP,
+    duration INT,  -- milliseconds
+    tags MAP<TEXT, TEXT>,
+    logs LIST<TEXT>,
+    error BOOLEAN,
+    PRIMARY KEY (trace_id, span_id)
+);
+
+CREATE INDEX ON spans (service);
+CREATE INDEX ON spans (duration);
+CREATE INDEX ON spans (error);
+CREATE INDEX ON spans (start_time);
+```
+
+Query patterns:
+- Find trace by ID: SELECT * WHERE trace_id = ?
+- Find slow traces: SELECT * WHERE duration > 1000 AND start_time > now() - 1h
+- Find errors: SELECT * WHERE error = true AND start_time > now() - 1h
+
+
+LOGS (Elasticsearch / Full-Text Search):
+================================================================================
+
+Index: logs-YYYY-MM-DD
+```
+{
+    "timestamp": "2026-01-31T12:00:00Z",
+    "service": "api",
+    "level": "ERROR",
+    "message": "Failed to connect to database",
+    "trace_id": "abc123",  // Correlation with traces
+    "span_id": "def456",
+    "tags": {
+        "environment": "production",
+        "region": "us-east-1"
+    }
+}
+```
+
+Query patterns:
+- Full-text search: message:"database connection"
+- Filter by service: service:"api" AND level:"ERROR"
+- Correlation: trace_id:"abc123"
+
+
+================================================================================
+TRADE-OFFS & DESIGN DECISIONS
+================================================================================
+
+1. PUSH vs PULL (for metrics)
+   ✅ Chosen: Push (agents send to collectors)
+   - Reason: Works with dynamic infrastructure (containers, serverless)
+   - Trade-off: Prometheus uses pull (simpler, but requires service discovery)
+
+2. HEAD-BASED vs TAIL-BASED SAMPLING (for traces)
+   ✅ Chosen: Tail-based sampling
+   - Reason: Keep important traces (errors, slow requests)
+   - Trade-off: Requires buffering (memory intensive)
+
+3. PROMETHEUS vs INFLUXDB (for metrics storage)
+   ✅ Chosen: Prometheus
+   - Reason: Industry standard, great query language (PromQL)
+   - Trade-off: InfluxDB has better write performance
+
+4. CASSANDRA vs ELASTICSEARCH (for traces)
+   ✅ Chosen: Cassandra
+   - Reason: Better for time-series data, cheaper at scale
+   - Trade-off: Elasticsearch has better query flexibility
+
+5. AGGREGATION AT SOURCE vs AT BACKEND
+   ✅ Chosen: Hybrid (pre-aggregate latency, raw for counters)
+   - Reason: Reduce cardinality for latency, keep flexibility for counters
+   - Trade-off: More complex agent logic
+
+
+================================================================================
+MONITORING & ALERTING
+================================================================================
+
+KEY METRICS:
+- Ingestion rate (metrics/sec, traces/sec)
+- Ingestion lag (time from emit to storage)
+- Query latency (p50, p99)
+- Storage size (metrics, traces, logs)
+- Cardinality (unique time series)
+- Sampling rate (% of traces kept)
+
+ALERTS:
+- Ingestion lag > 10 seconds (HIGH)
+- Query latency p99 > 1 second (MEDIUM)
+- Cardinality > 10M time series (HIGH)
+- Storage growth > 100 GB/day (MEDIUM)
+- Collector CPU > 80% (MEDIUM)
+
+DASHBOARDS:
+- Ingestion rate over time
+- Query latency percentiles
+- Top services by metric count
+- Top services by trace count
+- Storage size by retention period
+
+
+================================================================================
+CAPACITY PLANNING & COST
+================================================================================
+
+COMPUTE:
+- Collectors: 10 instances (c5.xlarge) - $1.5K/month
+- Processors (Flink): 5 instances (c5.2xlarge) - $1.5K/month
+- Prometheus: 3 instances (r5.2xlarge) - $1.5K/month
+- Cassandra: 5 instances (i3.2xlarge) - $2.5K/month
+- Total: ~$7K/month
+
+STORAGE:
+- Metrics: 1.5 TB (15 days) + 25 GB (1 year) - $50/month
+- Traces: 6.5 TB (15 days) - $200/month
+- Logs: 10 TB (30 days) - $300/month
+- Total: ~$550/month
+
+NETWORK:
+- Ingestion: 133 Mbps - $500/month
+- Queries: 50 Mbps - $200/month
+- Total: ~$700/month
+
+TOTAL COST: ~$8.3K/month for 1000 services
+
+
+================================================================================
+ADVANCED TOPICS (BONUS)
+================================================================================
+
+1. OPENTELEMETRY
+   - Vendor-neutral standard for metrics, traces, logs
+   - Single agent for all telemetry
+   - Auto-instrumentation for popular frameworks
+
+2. EXEMPLARS
+   - Link metrics to traces
+   - Example: High latency metric → Click → See trace
+   - Powerful for debugging
+
+3. CONTINUOUS PROFILING
+   - CPU/memory profiling in production
+   - Find performance bottlenecks
+   - Tools: Pyroscope, Parca
+
+4. DISTRIBUTED TRACING CONTEXT PROPAGATION
+   - W3C Trace Context standard
+   - Propagate trace_id across services (HTTP, gRPC, Kafka)
+   - Ensure consistent tracing
+
+5. COST OPTIMIZATION
+   - Aggressive downsampling (1-second → 1-minute after 1 day)
+   - Delete old data (15 days for high-res, 1 year for downsampled)
+   - Use object storage (S3) for cold data
+
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+│  │ Collector    │  │ Collector    │  │ Collector    │             │
+│  │ (Stateless)  │  │ (Stateless)  │  │ (Stateless)  │             │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘             │
+│         │                 │                 │                       │
+│         │ Validate        │ Sample          │ Parse                │
+│         │ Aggregate       │ Enrich          │ Filter               │
+│         │                 │                 │                       │
+└─────────┼─────────────────┼─────────────────┼───────────────────────┘
+          │                 │                 │
+          ▼                 ▼                 ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                         MESSAGE QUEUE (Kafka)                       │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐             │
+│  │ metrics      │  │ traces       │  │ logs         │             │
+│  │ topic        │  │ topic        │  │ topic        │             │
+│  └──────────────┘  └──────────────┘  └──────────────┘             │
+└─────────┼─────────────────┼─────────────────┼───────────────────────┘
+          │                 │                 │
+          ▼                 ▼                 ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                         PROCESSING LAYER                            │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐             │
+│  │ Metrics      │  │ Trace        │  │ Log          │             │
+│  │ Processor    │  │ Processor    │  │ Processor    │             │
+│  │ (Flink)      │  │ (Flink)      │  │ (Flink)      │             │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘             │
+│         │                 │                 │                       │
+│         │ Downsample      │ Index           │ Index                │
+│         │ Aggregate       │ Analyze         │ Extract              │
+│         │                 │                 │                       │
+└─────────┼─────────────────┼─────────────────┼───────────────────────┘
+          │                 │                 │
+          ▼                 ▼                 ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                         STORAGE LAYER                               │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐             │
+│  │ Prometheus   │  │ Cassandra    │  │ Elasticsearch│             │
+│  │ (Metrics)    │  │ (Traces)     │  │ (Logs)       │             │
+│  │ Time-series  │  │ Wide-column  │  │ Full-text    │             │
+│  └──────────────┘  └──────────────┘  └──────────────┘             │
+└─────────┼─────────────────┼─────────────────┼───────────────────────┘
+          │                 │                 │
+          ▼                 ▼                 ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                         QUERY LAYER                                 │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐             │
+│  │ Query API    │  │ Alerting     │  │ Dashboard    │             │
+│  │ (GraphQL)    │  │ Engine       │  │ (Grafana)    │             │
+│  └──────────────┘  └──────────────┘  └──────────────┘             │
+└─────────────────────────────────────────────────────────────────────┘
+
+================================================================================
+API ENDPOINTS ⭐ INTERVIEW FAVORITE
+================================================================================
+
+1. RECORD TRACE
+POST /api/traces
+{"trace_id": "trace_123", "span_id": "span_456", "service": "api", "duration_ms": 45}
+Response (201)
+
+2. QUERY TRACES
+GET /api/traces?service=api&min_duration=100&start_time=2024-01-01T00:00:00Z
+Response (200): {"traces": [...], "total": 150}
+
+3. RECORD METRIC
+POST /api/metrics
+{"name": "request_latency", "value": 0.045, "tags": {"service": "api"}}
+Response (201)
+
+HTTP STATUS CODES:
+200 OK, 201 Created, 400 Bad Request
+
+INTERVIEW Q&A:
+Q: What is distributed tracing?
+A: Track requests across multiple services using trace_id and span_id
+
+Q: What headers for tracing?
+A: X-Trace-ID, X-Span-ID, X-Parent-Span-ID
+
+Q: What API endpoints?
+A: POST /api/traces, GET /api/traces, POST /api/metrics
+
+================================================================================
+END OF DESIGN DOCUMENT
+================================================================================
+
